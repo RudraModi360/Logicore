@@ -66,20 +66,17 @@ def make_stream_handler():
 async def main():
     agent = Agent(
         provider="ollama",
-        model="gemma4:cloud",
+        model="gemma4:e4b-it-q4_K_M",
         debug=False,
         telemetry=False,
         max_iterations=60,
-        # tools=[],
+        # tools=[]
         model_config={"context_length": 32768, "model_tier": "large"},
     )
     
     print(f"Using model: {BLUE}{agent.model_name}{RESET}\n")
     p = agent.model_profile
-    print("context_length:", p.context_length)
-    print("tier:", p.tier)
-    print("masking_ratio:", p.masking_ratio, "-> protect", p.protection_threshold_tokens(), "tokens")
-    print("compression_ratio:", p.compression_ratio, "-> compress at", p.compression_threshold_tokens(), "tokens")
+
     on_event = make_stream_handler()
     print("Agent ready. Type 'quit' to exit.\n")
     while (msg := input("You: ").strip()) and msg != "quit":

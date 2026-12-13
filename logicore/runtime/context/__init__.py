@@ -1,39 +1,50 @@
-"""
-Context Window Management: Unified context management module.
+"""Logicore context subsystem.
 
-This module contains ALL context management logic:
-- ContextEngine: Public facade, main entry point for the agent's chat loop
-- ContextWindowManager: Internal orchestrator (masking → compression → truncation)
-- ContextManagementResult / EngineResult: Result types
-- TokenEstimator: Token counting and model context window lookup
-- TokenBudget: Model-specific token tracking
-- CompressionService: Intelligent history summarization
-- ToolOutputMaskingService: Backward-scanned FIFO masking
-- PromptAssembler: System prompt construction
-- MessagePipeline: System message injection/removal
-- ToolOutputDistiller: Per-tool-call result truncation
+Canonical runtime context package after S14 removal of legacy shim imports.
 """
 
 from logicore.runtime.context.manager import (
-    ContextWindowManager,
-    ContextManagementResult,
     ContextEngine,
+    ContextManagementResult,
+    ContextWindowManager,
     EngineResult,
 )
-from logicore.runtime.context.token_budget import TokenBudget, TokenUsage, TokenCategory
-from logicore.runtime.context.compression import CompressionService, CompressionResult
-from logicore.runtime.context.masking import ToolOutputMaskingService, MaskingResult
+from logicore.runtime.context.compression import (
+    CompressionResult,
+    CompressionService,
+)
+from logicore.runtime.context.masking import (
+    MaskingResult,
+    ToolOutputMaskingService,
+)
+from logicore.runtime.context.message_pipeline import MessagePipeline
+from logicore.runtime.context.prompt_assembler import PromptAssembler
+from logicore.runtime.context.token_budget import (
+    TokenBudget,
+    TokenCategory,
+    TokenUsage,
+)
+from logicore.runtime.context.tool_output_distiller import ToolOutputDistiller
 from logicore.runtime.context.token_estimator import (
-    TokenEstimator,
     MODEL_CONTEXT_WINDOWS,
+    TokenEstimator,
+    estimate_message_tokens,
+    estimate_tokens,
     get_model_context_window,
     get_tiktoken_counter,
-    estimate_tokens,
-    estimate_message_tokens,
 )
-from logicore.runtime.context.prompt_assembler import PromptAssembler
-from logicore.runtime.context.message_pipeline import MessagePipeline
-from logicore.runtime.context.tool_output_distiller import ToolOutputDistiller
+from logicore.runtime.context.ledger import ContextLedger, Fact
+from logicore.runtime.context.store import ContextStore
+from logicore.runtime.context.render import (
+    ContextContractError,
+    build_provider_adapter,
+    build_view,
+    stable_memory_text,
+    validate_view,
+    volatile_tail_sections,
+)
+from logicore.runtime.context.units import Unit, UnitValidationError, build_units, validate_units
+from logicore.runtime.context.compat import ContextEngineAdapter, ContextOwnershipAdapter
 
 __all__ = [
     # Facade
@@ -63,4 +74,20 @@ __all__ = [
     "get_tiktoken_counter",
     "estimate_tokens",
     "estimate_message_tokens",
+    # Units (S4)
+    "Unit",
+    "UnitValidationError",
+    "build_units",
+    "validate_units",
+    # Ledger / store (S4)
+    "ContextLedger",
+    "Fact",
+    "ContextStore",
+    # Render / adapters (S5)
+    "ContextContractError",
+    "build_provider_adapter",
+    "build_view",
+    "stable_memory_text",
+    "validate_view",
+    "volatile_tail_sections",
 ]

@@ -59,10 +59,8 @@ class ToolOutputDistiller:
             context_cfg.distillation_threshold_tokens,
             max(500, model_window // 10),
         )
-        # Excerpt length scales with window: on an 8k window ~204 chars, on a
-        # 128k window ~3200 chars. Floor of 200 keeps stubs readable on tiny
-        # windows; the divisor keeps the excerpt proportionate on huge ones.
-        self.excerpt_chars = max(200, model_window // 40)
+        divisor = getattr(context_cfg, "distillation_excerpt_divisor", 40)
+        self.excerpt_chars = max(200, model_window // max(1, divisor))
         self.exempt_tools: Set[str] = {t.lower() for t in context_cfg.distill_exempt_tools}
         self.session_root = session_root or os.path.join(tempfile.gettempdir(), DISTILLED_DIR)
 

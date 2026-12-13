@@ -156,6 +156,9 @@ class ContextConfig:
     # window-scaled threshold (window // 10, min 500 tokens).
     distillation_threshold_tokens: int = 8000
 
+    # Window-relative excerpt divisor for distilled stubs (chars = window // divisor).
+    distillation_excerpt_divisor: int = 40
+
     # Tool output distillation: tools whose results are never distilled
     # (insertion-time stage). read_file must pass so the agent sees the value
     # it just fetched; masking (history backstop) keeps its own separate set.

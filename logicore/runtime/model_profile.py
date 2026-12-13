@@ -121,6 +121,24 @@ class ModelProfile:
     source: str = "fallback"
     model_config: Dict[str, Any] = field(default_factory=dict)
 
+    # Window-derived tuning ratios (all expressed as fractions of the context
+    # window unless noted). Overridable via model_config.
+    min_prunable_ratio: float = 0.125
+    distillation_threshold_ratio: float = 0.10
+    distillation_excerpt_divisor: int = 40
+    preserve_recent_ratio: float = 0.30
+    preserve_recent_count: int = 10
+    reserved_response_ratio: float = 0.25
+    reserved_response_cap: int = 4096
+    hard_limit_margin: float = 0.05
+    system_prompt_ratio: float = 0.15
+    system_prompt_cap: int = 16000
+
+    # Optional absolute overrides (set via model_config); when set, they
+    # replace the ratio-derived value entirely.
+    min_prunable_tokens_abs: Optional[int] = None
+    distillation_threshold_tokens_abs: Optional[int] = None
+
     @classmethod
     def _build(
         cls,
@@ -140,6 +158,7 @@ class ModelProfile:
             model_name=model_name,
             source=source,
             model_config=dict(model_config or {}),
+            preserve_recent_count=max(5, min(40, int(context_length) // 4000)),
         )
 
     @classmethod
@@ -172,6 +191,37 @@ class ModelProfile:
                 profile.masking_ratio = float(override_mask)
             if isinstance(override_comp, (int, float)) and 0.0 < float(override_comp) < 1.0:
                 profile.compression_ratio = float(override_comp)
+
+            # Window-derived ratio overrides (model_config wins over tier defaults)
+            for key, attr in [
+                ("min_prunable_ratio", "min_prunable_ratio"),
+                ("distillation_threshold_ratio", "distillation_threshold_ratio"),
+                ("distillation_excerpt_divisor", "distillation_excerpt_divisor"),
+                ("preserve_recent_ratio", "preserve_recent_ratio"),
+                ("reserved_response_ratio", "reserved_response_ratio"),
+                ("hard_limit_margin", "hard_limit_margin"),
+                ("system_prompt_ratio", "system_prompt_ratio"),
+            ]:
+                val = model_config.get(key)
+                if isinstance(val, (int, float)) and 0.0 < float(val) < 1.0:
+                    setattr(profile, attr, float(val))
+
+            # Absolute overrides (model_config wins over ratio-derived defaults)
+            for key, attr in [
+                ("preserve_recent_count", "preserve_recent_count"),
+                ("reserved_response_cap", "reserved_response_cap"),
+                ("system_prompt_cap", "system_prompt_cap"),
+                ("system_prompt_max_tokens", "system_prompt_cap"),
+                ("min_prunable_tokens", "min_prunable_tokens_abs"),
+                ("distillation_threshold_tokens", "distillation_threshold_tokens_abs"),
+                ("distillation_excerpt_divisor", "distillation_excerpt_divisor"),
+                ("hard_limit_margin", None),
+            ]:
+                if attr is None:
+                    continue
+                val = model_config.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                    setattr(profile, attr, int(val))
             return profile
 
         meta = _registry_lookup(name)
@@ -229,12 +279,47 @@ class ModelProfile:
         """
         return max(1000, int(self.context_length * (1.0 - self.masking_ratio)))
 
+    def min_prunable_tokens(self) -> int:
+        if self.min_prunable_tokens_abs is not None:
+            return max(500, self.min_prunable_tokens_abs)
+        return max(500, int(self.context_length * self.min_prunable_ratio))
+
+    def distillation_threshold_tokens(self) -> int:
+        if self.distillation_threshold_tokens_abs is not None:
+            return max(500, self.distillation_threshold_tokens_abs)
+        return max(500, int(self.context_length * self.distillation_threshold_ratio))
+
+    def distillation_excerpt_chars(self) -> int:
+        return max(200, self.context_length // max(1, self.distillation_excerpt_divisor))
+
+    def reserved_response_tokens(self) -> int:
+        return min(self.reserved_response_cap,
+                   int(self.context_length * self.reserved_response_ratio))
+
+    def hard_limit_tokens(self) -> int:
+        return int((self.context_length - self.reserved_response_tokens())
+                   * (1.0 - self.hard_limit_margin))
+
+    def system_prompt_max_tokens(self) -> int:
+        return min(self.system_prompt_cap,
+                   int(self.context_length * self.system_prompt_ratio))
+
     def apply_to_context(self, context_config: Any) -> Any:
         """Write this profile into a ContextConfig (mutates and returns it)."""
         context_config.max_context_tokens = self.context_length
         context_config.compression_threshold_ratio = self.compression_ratio
         context_config.compression_threshold_tokens = self.compression_threshold_tokens()
         context_config.protection_threshold_tokens = self.protection_threshold_tokens()
+        context_config.min_prunable_tokens = self.min_prunable_tokens()
+        context_config.distillation_threshold_tokens = self.distillation_threshold_tokens()
+        context_config.distillation_excerpt_divisor = self.distillation_excerpt_divisor
+        context_config.preserve_recent_ratio = self.preserve_recent_ratio
+        context_config.preserve_recent_count = self.preserve_recent_count
+        context_config.reserved_response_cap = self.reserved_response_cap
+        context_config.reserved_response_ratio = self.reserved_response_ratio
+        context_config.hard_limit_margin = self.hard_limit_margin
+        context_config.system_prompt_max_tokens = self.system_prompt_max_tokens()
+        context_config.system_prompt_max_tokens_ratio = self.system_prompt_ratio
         return context_config
 
     def to_dict(self) -> Dict[str, Any]:
@@ -244,8 +329,21 @@ class ModelProfile:
             "context_length": self.context_length,
             "masking_ratio": self.masking_ratio,
             "compression_ratio": self.compression_ratio,
+            "min_prunable_ratio": self.min_prunable_ratio,
+            "distillation_threshold_ratio": self.distillation_threshold_ratio,
+            "preserve_recent_ratio": self.preserve_recent_ratio,
+            "preserve_recent_count": self.preserve_recent_count,
+            "reserved_response_ratio": self.reserved_response_ratio,
+            "reserved_response_cap": self.reserved_response_cap,
+            "hard_limit_margin": self.hard_limit_margin,
+            "system_prompt_ratio": self.system_prompt_ratio,
+            "system_prompt_cap": self.system_prompt_cap,
             "compression_threshold_tokens": self.compression_threshold_tokens(),
             "protection_threshold_tokens": self.protection_threshold_tokens(),
+            "min_prunable_tokens": self.min_prunable_tokens(),
+            "distillation_threshold_tokens": self.distillation_threshold_tokens(),
+            "hard_limit_tokens": self.hard_limit_tokens(),
+            "system_prompt_max_tokens": self.system_prompt_max_tokens(),
             "source": self.source,
             "model_config": dict(self.model_config),
         }

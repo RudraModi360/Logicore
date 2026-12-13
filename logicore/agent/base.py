@@ -71,6 +71,11 @@ class Agent:
         allow_tools: set = None,
         # Model profile override (Plan 01): {"context_length": int, "model_tier": str}
         model_config: Optional[Dict[str, Any]] = None,
+        # Context v2 configuration (S2): global policy, session profile, services, mode
+        context_policy: Optional[Dict[str, Any]] = None,
+        context_profile: Optional[str] = None,
+        context_services: Optional[Dict[str, Any]] = None,
+        context_mode: Optional[str] = None,
         # Storage (optional — enables session persistence)
         storage=None,
         # Composable components (optional overrides)
@@ -170,7 +175,32 @@ class Agent:
         _rt_config = RuntimeConfig.from_settings()
         self.runtime_config = _rt_config
         _rt_config.apply_model_profile(self.model_profile)
-        self.context_engine = ContextEngine(
+        # Env overrides win over profile-derived defaults, so operators can
+        # still force a value without editing model_config.
+        import os as _os
+        _env_overrides = {
+            "LOGICORE_PROTECTION_TOKENS": ("context.protection_threshold_tokens", int),
+            "LOGICORE_MIN_PRUNABLE_TOKENS": ("context.min_prunable_tokens", int),
+            "LOGICORE_HARD_LIMIT_MARGIN": ("context.hard_limit_margin", float),
+            "LOGICORE_PRESERVE_RECENT_COUNT": ("context.preserve_recent_count", int),
+            "LOGICORE_DISTILLATION_THRESHOLD": ("context.distillation_threshold_tokens", int),
+            "LOGICORE_RESERVED_RESPONSE_CAP": ("context.reserved_response_cap", int),
+        }
+        for env_name, (attr_path, cast) in _env_overrides.items():
+            raw = _os.environ.get(env_name)
+            if raw is None:
+                continue
+            try:
+                val = cast(raw)
+            except (TypeError, ValueError):
+                continue
+            obj = _rt_config
+            parts = attr_path.split(".")
+            for part in parts[:-1]:
+                obj = getattr(obj, part)
+            setattr(obj, parts[-1], val)
+        from logicore.runtime.context import ContextEngine as _LegacyContextEngine
+        legacy_engine = _LegacyContextEngine(
             config=_rt_config,
             llm_provider=self.provider,
             model_name=getattr(self, 'model_name', 'default'),
@@ -178,6 +208,50 @@ class Agent:
             telemetry_tracker=self.telemetry_tracker if self.telemetry_enabled else None,
             session_provider=self.get_session,
         )
+        # Wrap with migration bridge. When context_mode == "new_active", the
+        # bridge executes the v2 pipeline via self.context_store + Policy and
+        # falls back to the legacy engine on any error.
+        from logicore.runtime.context.compat import ContextEngineAdapter
+        self.context_engine = ContextEngineAdapter(
+            agent=self,
+            legacy_engine=legacy_engine,
+            mode=context_mode or "off",
+        )
+        self._core_context_engine = legacy_engine
+
+        # Context v2 (S2): build and store the resolved policy without changing
+        # the legacy context behavior.  The active mode is ``off`` during S0/S1,
+        # and is switched later through ``update_context_policy``/S3+.
+        from logicore.runtime.context.policy import ContextV2Policy
+        from logicore.runtime.context.policy_loader import PolicyLoader
+        from logicore.runtime.context.policy_resolver import PolicyResolver
+
+        self.context_policy = context_policy
+        self.context_profile = context_profile
+        self.context_services = context_services
+        self.context_mode = context_mode or "new_active"
+        _v2_policy = ContextV2Policy() if context_policy is None else PolicyLoader.from_mapping(context_policy)
+        from logicore.runtime.context.store import ContextStore
+        from logicore.runtime.context.compat import ContextOwnershipAdapter
+        self.context_store = ContextStore()
+        self._context_ownership = ContextOwnershipAdapter(self.context_store)
+        self.context_resolved_policy = PolicyResolver().resolve(
+            session={"context_profile": context_profile} if context_profile else None,
+            provider=self.provider,
+            model=self.model_name,
+            model_config=model_config,
+            policy=_v2_policy,
+        )
+        self._context_diagnostics = self._build_context_diagnostics(_v2_policy)
+
+        # keep the new-engine bridge in sync with the effective policy/mode
+        try:
+            self.context_engine.mode = self.context_mode
+            self.context_engine.policy = _v2_policy
+        except Exception:
+            pass
+
+        self._context_diagnostics_lock = False
 
         # Reasoning level
         # Loop detection / recovery engine, wired into the chat loop via
@@ -479,7 +553,8 @@ class Agent:
         tools_section = _format_tools(visible_tools)
         skills_section = self._build_skills_prompt_section()
         
-        assembler = self.context_engine.prompt_assembler
+        from logicore.runtime.context.prompt_assembler import PromptAssembler
+        assembler = PromptAssembler(token_estimator=self.context_engine.token_estimator, debug=getattr(self, "debug", False))
         
         if self._custom_system_message:
             self.default_system_message = assembler.patch_custom_prompt(
@@ -1036,6 +1111,41 @@ Available skills:
             "function": {"name": name, "description": description.strip(), "parameters": parameters}
         }
         self.add_custom_tool(schema, func)
+
+    def _build_context_diagnostics(self, policy) -> Dict[str, Any]:
+        resolved = getattr(self, "context_resolved_policy", None)
+        return {
+            "context_mode": getattr(self, "context_mode", "off"),
+            "context_policy": getattr(self, "context_policy", None),
+            "context_profile": getattr(self, "context_profile", None),
+            "context_services": getattr(self, "context_services", None),
+            "policy_version": getattr(policy, "version", 2),
+            "policy_hash": getattr(resolved, "hash", "") if resolved is not None else "",
+            "context_window": getattr(resolved, "window", None) if resolved is not None else None,
+            "source_map": getattr(resolved, "source_map", {}) if resolved is not None else {},
+        }
+
+    def update_context_policy(self, partial: Optional[Dict[str, Any]]) -> Any:
+        """Rebuild and re-resolve the context policy from a partial override."""
+        from logicore.runtime.context.policy import ContextV2Policy
+        from logicore.runtime.context.policy_loader import PolicyLoader
+        from logicore.runtime.context.policy_resolver import PolicyResolver
+
+        policy = ContextV2Policy() if partial is None else PolicyLoader.from_mapping(partial)
+        self.context_policy = partial
+        self.context_resolved_policy = PolicyResolver().resolve(
+            session={"context_profile": self.context_profile} if self.context_profile else None,
+            provider=self.provider,
+            model=self.model_name,
+            model_config=self.model_config,
+            policy=policy,
+        )
+        self._context_diagnostics = self._build_context_diagnostics(policy)
+        return self.context_resolved_policy
+
+    def context_diagnostics(self) -> Dict[str, Any]:
+        """Return a read-only diagnostics snapshot for the active context policy."""
+        return dict(self._context_diagnostics)
 
     # === Session Management ===
     
