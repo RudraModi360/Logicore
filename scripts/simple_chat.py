@@ -66,7 +66,7 @@ def make_stream_handler():
 async def main():
     agent = Agent(
         provider="ollama",
-        model="gemma4:e4b-it-q4_K_M",
+        model="bonsai-2:9b",
         debug=False,
         telemetry=False,
         max_iterations=60,

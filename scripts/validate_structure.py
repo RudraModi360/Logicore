@@ -62,7 +62,7 @@ module_tests = [
     ("logicore.telemetry", "from logicore.telemetry import TelemetryTracker"),
     ("logicore.mcp", "from logicore.mcp import MCPClientManager"),
     ("logicore.gateway", "from logicore.gateway import ProviderGateway, NormalizedMessage"),
-    ("logicore.context_engine", "from logicore.context_engine import ContextEngine, TokenEstimator"),
+    ("logicore.runtime.context", "from logicore.runtime.context import ContextEngine, TokenEstimator"),
     ("logicore.document", "from logicore.document import get_handler, BaseDocumentHandler"),
 ]
 
@@ -254,7 +254,7 @@ old_paths = [
     "logicore.session_manager",
     "logicore.document_handlers",
     "logicore.providers.gateway",
-    "logicore.context_engine",
+    # context_engine facade canonical bridge no longer required in allow list
     "logicore.tools.agent_tools",
     "logicore.tools.pdf_tools",
     "logicore.tools.media_search",
