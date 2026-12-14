@@ -4,6 +4,78 @@ from typing import List, Dict, Any, Tuple, Optional
 
 from logicore.utils.colors import error
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OpenAI-compatible endpoint handling
+#
+# Many inference servers (llama.cpp, vLLM, LM Studio, NIM, …) expose an
+# OpenAI-compatible API but reject request fields the official OpenAI API
+# accepts (`stream_options`, `tool_choice`, newer `max_completion_tokens`, …)
+# with a 400. The helpers below let callers declare what their endpoint
+# actually supports; the gateway then only sends declared fields and, for
+# undeclared endpoints, retries once without the rejected field instead of
+# failing the turn. Nothing here guesses beyond the official OpenAI/Groq
+# first-party endpoints.
+# ─────────────────────────────────────────────────────────────────────────────
+
+OPENAI_CAPABILITY_KEYS = (
+    "supports_stream_options",
+    "supports_tool_choice",
+    "supports_responses_api",
+    "supports_keep_alive",
+    "max_tokens_param",
+)
+
+
+def normalize_openai_base_url(endpoint: Optional[str]) -> Optional[str]:
+    """Normalize an OpenAI-compatible base URL for SDK ``base_url=`` use.
+
+    Strips trailing slashes and a trailing ``/chat/completions`` (or
+    ``/responses``) path people commonly paste from server docs — the SDK
+    appends the operation path itself, so leaving it produces a doubled
+    ``/chat/completions/chat/completions`` request that 404s.
+    """
+    if not endpoint:
+        return endpoint
+    url = str(endpoint).strip().rstrip("/")
+    for suffix in ("/chat/completions", "/responses"):
+        if url.lower().endswith(suffix):
+            url = url[: -len(suffix)].rstrip("/")
+            break
+    return url
+
+
+def is_official_openai_endpoint(endpoint: Optional[str]) -> bool:
+    return not endpoint or "api.openai.com" in str(endpoint).lower()
+
+
+def is_official_groq_endpoint(endpoint: Optional[str]) -> bool:
+    return not endpoint or "api.groq.com" in str(endpoint).lower()
+
+
+def extract_openai_capabilities(
+    kwargs: Optional[Dict[str, Any]],
+    model_config: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Split capability declarations out of provider kwargs/model_config.
+
+    Recognized keys (see ``OPENAI_CAPABILITY_KEYS``) may be passed either as
+    provider constructor kwargs or inside ``model_config``; they are popped
+    so they are never forwarded into SDK client constructors (which would
+    reject unknown arguments). Returns ``(capabilities, remaining_kwargs)``.
+    The caller's ``model_config`` dict is not mutated.
+    """
+    caps: Dict[str, Any] = {}
+    remaining: Dict[str, Any] = dict(kwargs or {})
+    if model_config:
+        for key in OPENAI_CAPABILITY_KEYS:
+            if key in model_config and key not in caps:
+                caps[key] = model_config[key]
+    for key in OPENAI_CAPABILITY_KEYS:
+        if key in remaining:
+            caps[key] = remaining.pop(key)
+    return caps, remaining
+
 def extract_content(message_content: Any) -> Tuple[str, List[Dict[str, Any]]]:
     """
     Extracts text and media (images/audio) from a message content.

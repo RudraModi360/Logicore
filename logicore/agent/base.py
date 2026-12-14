@@ -76,6 +76,11 @@ class Agent:
         context_profile: Optional[str] = None,
         context_services: Optional[Dict[str, Any]] = None,
         context_mode: Optional[str] = None,
+        # Experiment context debugging: when True, per-prepare wire dumps,
+        # summarizer captures and full transcripts are kept on disk under
+        # the session's context_experiment dir. Env LOGICORE_SAVE_TRANSCRIPTS
+        # (when set) overrides this.
+        save_transcripts: bool = False,
         # Storage (optional — enables session persistence)
         storage=None,
         # Composable components (optional overrides)
@@ -229,7 +234,8 @@ class Agent:
         self.context_policy = context_policy
         self.context_profile = context_profile
         self.context_services = context_services
-        self.context_mode = context_mode or "new_active"
+        self.context_mode = context_mode or "experiment"
+        self.save_transcripts = save_transcripts
         _v2_policy = ContextV2Policy() if context_policy is None else PolicyLoader.from_mapping(context_policy)
         from logicore.runtime.context.store import ContextStore
         from logicore.runtime.context.compat import ContextOwnershipAdapter
@@ -1432,7 +1438,11 @@ Available skills:
         if new_session:
             session_id = self.create_session(tags=session_tags)
         elif session_id is None:
-            session_id = f"default-{uuid.uuid4().hex[:8]}"
+            # Stable default session: consecutive calls without an explicit
+            # id are one conversation (matches stream_sync's default).
+            # Minting a fresh id per call silently discarded history and
+            # split transcripts/state into a new folder every turn.
+            session_id = "default"
         if session_tags and session_id not in self.sessions:
             session = self.get_session(session_id)
             session.metadata["tags"] = session_tags
@@ -1497,7 +1507,11 @@ Available skills:
         if new_session:
             session_id = self.create_session(tags=session_tags)
         elif session_id is None:
-            session_id = f"default-{uuid.uuid4().hex[:8]}"
+            # Stable default session: consecutive calls without an explicit
+            # id are one conversation (matches stream_sync's default).
+            # Minting a fresh id per call silently discarded history and
+            # split transcripts/state into a new folder every turn.
+            session_id = "default"
         if session_tags and session_id not in self.sessions:
             session = self.get_session(session_id)
             session.metadata["tags"] = session_tags

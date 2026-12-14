@@ -64,7 +64,30 @@ class ContextEngineAdapter:
             return legacy.distill_tool_result(tool_name, result, reused, session_id=session_id)
         return str(result)
 
+    def _get_experiment_adapter(self):
+        exp = self.__dict__.get("_experiment_adapter")
+        if exp is None:
+            from logicore.runtime.context.experiment_adapter import ExperimentContextAdapter
+
+            exp = ExperimentContextAdapter(
+                agent=self.agent, legacy_engine=self._legacy, policy=self.policy, mode="experiment"
+            )
+            self.__dict__["_experiment_adapter"] = exp
+        exp.policy = self.policy
+        exp.mode = "experiment"
+        return exp
+
+    def set_tool_schemas(self, schemas) -> None:
+        """Forward tool schemas to the experiment adapter (orchestrator hook, guarded there)."""
+        if self.mode == "experiment":
+            try:
+                self._get_experiment_adapter().set_tool_schemas(schemas)
+            except Exception:
+                pass
+
     async def prepare_messages(self, messages, session_id="default"):
+        if self.mode == "experiment":
+            return await self._get_experiment_adapter().prepare_messages(messages, session_id=session_id)
         if self.mode != "new_active":
             legacy = getattr(self, "_legacy", None)
             if legacy is not None and hasattr(legacy, "prepare_messages"):
@@ -121,10 +144,14 @@ class ContextEngineAdapter:
         return view, budget
 
     def remove_hint(self, messages, hint):
+        if self.mode == "experiment":
+            return self._get_experiment_adapter().remove_hint(messages, hint)
         # Typed instructions are the canonical hint replacement.
         return messages
 
     def inject_hint(self, messages, message):
+        if self.mode == "experiment":
+            return self._get_experiment_adapter().inject_hint(messages, message)
         # Legacy hint injection is retired in favor of typed instructions.
         text_hint = message if isinstance(message, str) else str(message.get("content") or message)
         try:

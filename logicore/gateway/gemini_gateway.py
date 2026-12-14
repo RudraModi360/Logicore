@@ -18,6 +18,11 @@ from .base import (
     _dispatch_stream_text,
     _dispatch_stream_reasoning,
     _dispatch_event,
+    _queue_stream,
+    _async_iter_stream,
+    ProviderEndpointError,
+    StreamIdleTimeout,
+    _to_endpoint_error,
 )
 
 
@@ -363,6 +368,8 @@ class GeminiGateway(ProviderGateway):
             )
             
             return self._parse_response(response)
+        except ProviderEndpointError:
+            raise
         except Exception as e:
             error_msg = str(e)
             if "image" in error_msg.lower() and ("support" in error_msg.lower() or "type" in error_msg.lower()):
@@ -370,7 +377,7 @@ class GeminiGateway(ProviderGateway):
                     raise ValueError(f"Gemini model '{self.model_name}' does not support this image/data type.") from e
             if "empty" in error_msg.lower() or "must contain" in error_msg.lower():
                 raise ValueError(f"Gemini returned empty response. Original: {error_msg}")
-            raise
+            raise _to_endpoint_error(e, self.provider, self.model_name) from e
 
     async def chat_stream(self, messages, tools=None, on_token=None, on_event=None, max_tokens=None) -> NormalizedMessage:
         from google.genai import types
@@ -426,13 +433,16 @@ class GeminiGateway(ProviderGateway):
         tool_calls = []
         fc_index = {}
         last_usage_metadata = None
+        finish_reason = None
 
         async def _process_chunk(chunk):
-            nonlocal content, tool_calls, fc_index, last_usage_metadata
-            
+            nonlocal content, tool_calls, fc_index, last_usage_metadata, finish_reason
+
             # Track usage from the last chunk (Gemini puts it on the final chunk)
             if hasattr(chunk, "usage_metadata") and chunk.usage_metadata:
                 last_usage_metadata = chunk.usage_metadata
+            if chunk.candidates and getattr(chunk.candidates[0], "finish_reason", None):
+                finish_reason = str(chunk.candidates[0].finish_reason)
             
             # Process text content
             if chunk.text:
@@ -479,23 +489,26 @@ class GeminiGateway(ProviderGateway):
                         tool_calls[idx]["function"]["arguments"] = json.dumps(existing)
 
         if stream is not None:
-            # Async streaming path
+            # Async streaming path (heartbeat + idle timeout via shared helper;
+            # previously a bare `async for` that could hang forever).
             _gateway_debug(self, "Using async streaming path")
-            async for chunk in stream:
-                await _process_chunk(chunk)
+            try:
+                async for chunk in _async_iter_stream(stream, on_event):
+                    await _process_chunk(chunk)
+            except (StreamIdleTimeout, ProviderEndpointError):
+                raise
+            except Exception as e:
+                raise _to_endpoint_error(e, self.provider, self.model_name) from e
         else:
             # Sync fallback with queue
             _gateway_debug(self, "Using sync fallback with queue")
-            while True:
-                try:
-                    msg_type, data = q.get(timeout=60)
-                    if msg_type == "done":
-                        break
-                    if msg_type == "error":
-                        raise data
+            try:
+                async for _msg_type, data in _queue_stream(q, on_event):
                     await _process_chunk(data)
-                except queue.Empty:
-                    break
+            except (StreamIdleTimeout, ProviderEndpointError):
+                raise
+            except Exception as e:
+                raise _to_endpoint_error(e, self.provider, self.model_name) from e
 
         usage = None
         if last_usage_metadata:
@@ -512,4 +525,7 @@ class GeminiGateway(ProviderGateway):
             if usage:
                 _gateway_debug(self, f"chat_stream usage: {usage}")
 
-        return NormalizedMessage(role="assistant", content=content, tool_calls=tool_calls, usage=usage)
+        return NormalizedMessage(
+            role="assistant", content=content, tool_calls=tool_calls, usage=usage,
+            finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"),
+        )

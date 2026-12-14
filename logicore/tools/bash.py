@@ -127,8 +127,8 @@ class SmartBashTool(BaseTool):
     args_schema = SmartBashParams
     
     def __init__(self):
-        from .execution import ExecuteCommandTool
-        self.exec_tool = ExecuteCommandTool()
+        from .execution import _BashEngine
+        self.exec_tool = _BashEngine()
     
     def run(self, command: str, purpose: str = None, working_dir: str = None,
             workdir: str = None, timeout: int = 60) -> ToolResult:

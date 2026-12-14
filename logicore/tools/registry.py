@@ -1,4 +1,5 @@
 from typing import Dict, Any, List, Optional, Set
+import json
 import logging
 
 from .base import BaseTool, ToolResult
@@ -9,7 +10,6 @@ from .filesystem import (
     ListFilesTool, SearchFilesTool, FastGrepTool
 )
 from .execution import (
-    ExecuteCommandTool, CodeExecuteTool, 
     ListProcessesTool, KillProcessTool, GetProcessInfoTool,
     GetProcessOutputTool, TailProcessOutputTool, WatchProcessTool
 )
@@ -33,7 +33,7 @@ from .skill_loader import LoadSkillTool
 TOOL_PRESETS = {
     "lightweight": [
         "read_file", "create_file", "edit_file", "list_files",
-        "search_files", "fast_grep", "execute_command", "code_execute",
+        "search_files", "fast_grep", "bash",
         "list_processes", "kill_process", "get_process_info",
         "get_process_output", "tail_process_output", "watch_process",
         "web_search", "git_command"
@@ -44,8 +44,8 @@ TOOL_PRESETS = {
         # Filesystem
         "read_file", "create_file", "edit_file", "delete_file",
         "list_files", "search_files", "fast_grep",
-        # Execution
-        "code_execute",
+        # Execution (bash is in the core list above; Python code is
+        # auto-detected by bash — there is no separate python-execution tool)
         # Process management
         "list_processes", "kill_process", "get_process_output",
         # Web
@@ -69,7 +69,7 @@ TOOL_PRESETS = {
         # Copilot - coding focused with filesystem and execution
         "read_file", "create_file", "edit_file", "delete_file",
         "list_files", "search_files", "fast_grep",
-        "execute_command", "code_execute",
+        "bash",
         "list_processes", "kill_process", "get_process_output",
         "git_command",
         "web_search", "url_fetch",
@@ -93,11 +93,11 @@ TOOL_PRESETS = {
     "full": "__all__",  # Load all tools
     "minimal": [
         "read_file", "create_file", "edit_file", "list_files",
-        "execute_command", "code_execute"
+        "bash"
     ],
     "webdev": [
         "read_file", "create_file", "edit_file", "list_files",
-        "search_files", "fast_grep", "execute_command", "code_execute",
+        "search_files", "fast_grep", "bash",
         "list_processes", "kill_process", "get_process_output",
         "web_search", "url_fetch"
     ],
@@ -111,7 +111,7 @@ TOOL_CATEGORIES = {
         "read_file", "create_file", "edit_file", "delete_file",
         "list_files", "search_files", "fast_grep",
     ],
-    "execution": ["execute_command", "code_execute"],
+    "execution": ["bash"],
     "process": [
         "list_processes", "kill_process", "get_process_info",
         "get_process_output", "tail_process_output", "watch_process",
@@ -161,9 +161,9 @@ class ToolRegistry:
             "list_files": ListFilesTool,
             "search_files": SearchFilesTool,
             "fast_grep": FastGrepTool,
-            # Execution
-            "execute_command": ExecuteCommandTool,
-            "code_execute": CodeExecuteTool,
+            # Execution: only `bash` (SmartBashTool) is registered.
+            # execution.py's _BashEngine is its internal engine,
+            # not a separately exposed tool.
             # Process management
             "list_processes": ListProcessesTool,
             "kill_process": KillProcessTool,
@@ -255,6 +255,31 @@ class ToolRegistry:
                    "should_rotate_credential": classified.should_rotate_credential},
             )
 
+        # Normalize arguments: direct callers may pass a JSON string or
+        # None; **unpacking those into the params model failed with an
+        # opaque "argument after ** must be a mapping" TypeError.
+        if tool_args is None:
+            tool_args = {}
+        elif isinstance(tool_args, str):
+            try:
+                parsed_args = json.loads(tool_args) if tool_args.strip() else {}
+            except (ValueError, TypeError):
+                return ToolResult(
+                    success=False,
+                    error=f"Tool '{tool_name}' received invalid JSON arguments: {tool_args[:200]!r}",
+                )
+            if not isinstance(parsed_args, dict):
+                return ToolResult(
+                    success=False,
+                    error=f"Tool '{tool_name}' arguments must be a JSON object, got {type(parsed_args).__name__}.",
+                )
+            tool_args = parsed_args
+        elif not isinstance(tool_args, dict):
+            return ToolResult(
+                success=False,
+                error=f"Tool '{tool_name}' arguments must be a dict or JSON object string, got {type(tool_args).__name__}.",
+            )
+
         try:
             # Pydantic validation
             validated_args = tool.args_schema(**tool_args).model_dump()
@@ -318,7 +343,7 @@ APPROVAL_REQUIRED_TOOLS = [
     'create_file', 'edit_file', 'web_search', 'image_search', 'url_fetch', 'convert_document',
     'add_cron_job', 'remove_cron_job'
 ]
-DANGEROUS_TOOLS = ['delete_file', 'execute_command', 'git_command', 'code_execute']
+DANGEROUS_TOOLS = ['delete_file', 'bash', 'git_command']
 
 # Tools that must ALWAYS be available regardless of `tools=[]` or other
 # opt-out flags.  These give the agent the minimum ability to decompose

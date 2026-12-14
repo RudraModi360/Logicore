@@ -45,6 +45,7 @@ from logicore.runtime.context.render import (
 )
 from logicore.runtime.context.units import Unit, UnitValidationError, build_units, validate_units
 from logicore.runtime.context.compat import ContextEngineAdapter, ContextOwnershipAdapter
+from logicore.runtime.context.experiment_adapter import ExperimentContextAdapter
 
 __all__ = [
     # Facade
@@ -90,4 +91,9 @@ __all__ = [
     "stable_memory_text",
     "validate_view",
     "volatile_tail_sections",
+    # Compat adapters (previously imported but missing from __all__, which
+    # also broke the logicore.context_engine barrel re-export).
+    "ContextEngineAdapter",
+    "ContextOwnershipAdapter",
+    "ExperimentContextAdapter",
 ]

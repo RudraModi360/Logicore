@@ -209,7 +209,7 @@ def get_tool_guidance_section(enabled_tools: List[str]) -> str:
         guidance_parts.append("")
     
     # Execution tools
-    exec_tools = ["bash", "code_execute"]
+    exec_tools = ["bash"]
     if any(tool in enabled_tools for tool in exec_tools):
         guidance_parts.append("### Command Execution")
         if "bash" in enabled_tools:

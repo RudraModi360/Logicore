@@ -47,8 +47,7 @@ CORE_TOOL_NAMES: frozenset[str] = frozenset({
     # Filesystem (core reads/writes)
     "read_file", "create_file", "edit_file", "delete_file",
     "list_files", "search_files", "fast_grep",
-    # Execution
-    "execute_command", "code_execute",
+    # Execution (`bash` is listed under SmartAgent internals below)
     # Process management
     "list_processes", "kill_process", "get_process_info",
     "get_process_output", "tail_process_output", "watch_process",

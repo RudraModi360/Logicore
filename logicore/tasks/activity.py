@@ -93,7 +93,7 @@ class ActivityTracker:
             is_search=tool_name in ("search_files", "fast_grep", "grep"),
             is_read=tool_name in ("read_file", "read_document"),
             is_write=tool_name in ("create_file", "edit_file", "write_file"),
-            is_bash=tool_name in ("bash", "execute_command"),
+            is_bash=tool_name in ("bash",),
             success=success,
             metadata=metadata or {},
         )

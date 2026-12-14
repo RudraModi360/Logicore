@@ -43,18 +43,12 @@ TOOL_FAILED_HINT = (
 
 # Tool-specific failure hints with recovery guidance
 TOOL_FAILURE_HINTS = {
-    "code_execute": (
-        "The code execution failed. Common causes:\n"
-        "- Syntax errors: Check the code for typos, missing colons, wrong indentation\n"
-        "- Import errors: Install missing modules with 'pip install module_name'\n"
-        "- Runtime errors: Check variable types, function arguments, and file paths\n"
-        "DO NOT retry the same code. Fix the code first, then execute again."
-    ),
-    "execute_command": (
+    "bash": (
         "The command execution failed. Common causes:\n"
         "- Command not found: Check if the command exists on this system\n"
         "- Permission denied: Try running with different permissions\n"
         "- Path not found: Verify the path exists before using it\n"
+        "- Syntax errors in inline code: Write multi-line Python to a file with create_file, then run it\n"
         "DO NOT retry the same command. Fix the issue first."
     ),
     "create_file": (

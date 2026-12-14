@@ -1,6 +1,7 @@
 import ollama
 from typing import Optional, Dict, Any
 from .base import LLMProvider
+from logicore.providers.utils import extract_openai_capabilities
 
 
 class OllamaProvider(LLMProvider):
@@ -15,8 +16,16 @@ class OllamaProvider(LLMProvider):
                  model_config: Optional[Dict[str, Any]] = None, **kwargs):
         self.model_name = model_name
         self.endpoint = endpoint
+        # Pop capability declarations so they never reach the httpx-backed
+        # ollama.Client constructor as unknown arguments.
+        caps, kwargs = extract_openai_capabilities(kwargs, model_config)
+        self.supports_keep_alive = caps.get("supports_keep_alive", True)
         if endpoint:
             kwargs["host"] = endpoint
+        # Bound requests/streams — previously no timeout, so a stalled local
+        # Ollama server could hang the agent forever. (ollama.Client forwards
+        # kwargs to httpx.)
+        kwargs.setdefault("timeout", 180.0)
         self.client = ollama.Client(**kwargs)
         explicit_context = (
             model_config.get("context_length")

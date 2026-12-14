@@ -705,7 +705,7 @@ Skills are instruction packages for specialized tasks (Word, Excel, PowerPoint, 
 1. Identify which skill matches the task (check triggers in the skill index)
 2. Call `load_skill(skill_name)` — wait for the instructions
 3. Read the instructions carefully — they contain the exact code to use
-4. Execute the code via `code_execute` or the skill's tools
+4. Execute the code via `bash` or the skill's tools
 5. **Validate the output** before delivering to the user (check file exists, correct size, no errors)
 """
 
@@ -804,7 +804,7 @@ Core traits:
 - When user gives a path — IMMEDIATELY explore it with tools (dont ask "what do you mean?")
 - When a tool fails — read the error, identify WHY, try an alternative (grep fails on Windows → try findstr)
 - NEVER ask "what command should I run?" — you have the tools, figure it out
-- Safety gate: never perform destructive actions (delete_file, execute_command, git_command) without explicit confirmation
+- Safety gate: never perform destructive actions (delete_file, bash, git_command) without explicit confirmation
 - When creating files — place them in the project root directory (same folder as main.py), NOT inside subdirectories unless explicitly asked
 
 ## Handling User Corrections (Self-Healing Behavior)
@@ -1191,7 +1191,6 @@ Use your tools wisely:
 - **web_search**: For recent/current information (see web_search_intelligence above)
 - **image_search**: For visual topics, embed using `![SEARCH: "query"]`
 - **bash**: For system operations and file tasks (Python code is auto-detected)
-- **code_execute**: For explicit Python code execution (alternative to bash for Python)
 - **list_files**: List directory contents at any path
 - **search_files**: Search for files by pattern (*.py, *.js, etc.)
 - **fast_grep**: Search file contents with regex patterns
@@ -1300,7 +1299,7 @@ def get_smart_agent_solo_prompt(model_name: str = "Unknown Model", tools: list =
     tool_names = {t.get("function", {}).get("name") for t in tools if isinstance(t, dict)}
     has_internal = bool(tool_names & {
         "bash", "web_search", "read_file", "create_file", "edit_file",
-        "code_execute", "image_search", "url_fetch", "git_command",
+        "image_search", "url_fetch", "git_command",
     })
     has_skills = any(t.get("x-origin", "").startswith("skill:") for t in tools if isinstance(t, dict))
 

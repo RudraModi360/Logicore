@@ -253,7 +253,7 @@ You are ready to help. Use your tools effectively.
         
         Args:
             message: The user's message (str or list with multimodal content)
-            session_id: Session ID for conversation context (auto-generated if None)
+            session_id: Session ID for conversation context (reuses the "default" session if None)
             stream: Whether to stream the response
             generate_walkthrough: Provide a summary of execution at the end
             
@@ -295,7 +295,7 @@ You are ready to help. Use your tools effectively.
         
         Args:
             message: The user's message
-            session_id: Session ID for conversation context (auto-generated if None)
+            session_id: Session ID for conversation context (reuses the "default" session if None)
             generate_walkthrough: Provide a summary of execution at the end
             
         Returns:

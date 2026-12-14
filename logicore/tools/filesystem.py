@@ -30,7 +30,9 @@ else:
 def set_workspace_root(root: str):
     """Set the workspace root for path traversal protection."""
     global _workspace_root
-    _workspace_root = os.path.abspath(root) if root else None
+    # realpath (not abspath): macOS tmp dirs are symlinked (/var -> /private/var),
+    # and abspath-only comparison then rejects every relative path as "outside".
+    _workspace_root = os.path.realpath(root) if root else None
 
 def get_workspace_root() -> Optional[str]:
     """Get the current workspace root."""
@@ -44,12 +46,12 @@ def validate_path(file_path: str) -> tuple[bool, str]:
       1. Path is not within blocked system directories
       2. Path stays within workspace root (if set)
     """
-    abs_path = os.path.abspath(file_path)
+    abs_path = os.path.realpath(file_path)
 
     # Check blocked system paths
     for blocked in _BLOCKED_PATHS:
         try:
-            if os.path.commonpath([abs_path, blocked]) == blocked:
+            if os.path.commonpath([abs_path, os.path.realpath(blocked)]) == os.path.realpath(blocked):
                 return False, f"Access denied: path is within system directory '{blocked}'"
         except (ValueError, OSError):
             pass
@@ -138,6 +140,12 @@ class ReadFileTool(BaseTool):
 
     def run(self, file_path: str, start_line: int = None, end_line: int = None) -> ToolResult:
         try:
+            if not isinstance(file_path, str) or not file_path.strip():
+                return ToolResult(
+                    success=False,
+                    error="read_file requires a non-empty 'file_path' argument. "
+                          "Provide the path of the file to read, e.g. {\"file_path\": \"logicore/agent/base.py\"}.",
+                )
             is_valid, err = validate_path(file_path)
             if not is_valid:
                 return ToolResult(success=False, error=err)

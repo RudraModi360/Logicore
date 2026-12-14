@@ -324,7 +324,7 @@ class ChatOrchestrator:
         if emitter:
             emitter.emit(StreamEvent.create(StreamEventType.RUN_START, {}))
 
-        # Bind the emitter to the current context so tools (e.g. execute_command)
+        # Bind the emitter to the current context so tools (e.g. bash)
         # can emit intermediate TOOL_OUTPUT events without receiving the emitter
         # explicitly through their argument schema.
         # Reset first to clear any stale emitter from a previous call.
@@ -386,6 +386,14 @@ class ChatOrchestrator:
                 for t in all_tools
                 if isinstance(t, dict)
             ]
+            # Experiment context engine budgets tool-schema tokens from the
+            # live schema set; other engines ignore this hook.
+            _set_schemas = getattr(self.agent.context_engine, "set_tool_schemas", None)
+            if callable(_set_schemas):
+                try:
+                    _set_schemas(all_tools or [])
+                except Exception:
+                    pass
 
         # Reminder routing hint
         reminder_hint = self.agent._build_reminder_routing_hint(text_for_reminder, tool_names)
@@ -445,6 +453,12 @@ class ChatOrchestrator:
             # Drop tools currently in loop cooldown so the model can't repeat them.
             if all_tools is not None:
                 all_tools = self._filter_cooled_down_tools(all_tools, session_id)
+                _set_schemas = getattr(self.agent.context_engine, "set_tool_schemas", None)
+                if callable(_set_schemas):
+                    try:
+                        _set_schemas(all_tools or [])
+                    except Exception:
+                        pass
 
             # 1. Get LLM response
             response = None
@@ -737,6 +751,27 @@ class ChatOrchestrator:
                     session.add_message(tool_msg)
                     if self.debug:
                         logger.warning(f"[Tool] Dropped malformed tool call (unparseable): {str(tc)[:200]}")
+                    continue
+
+                # Normalize arguments to a dict NOW: providers emit
+                # `arguments` as a JSON string (SDK shape), and every
+                # pre-execution consumer below (loop detection, guardrails,
+                # hooks) assumes a dict. Passing the raw string through
+                # crashed the whole turn in guardrails._extract_resource_key
+                # with "'str' object has no attribute 'get'" (read_file({})).
+                args, _arg_parse_error = self.agent.tool_executor.parse_tool_arguments(name, args)
+                if _arg_parse_error:
+                    bad_args = self.agent.tool_executor.normalize_tool_result(
+                        name, {"success": False, "error": _arg_parse_error}
+                    )
+                    tool_msg = {
+                        "role": "tool",
+                        "name": name,
+                        "content": self.agent._serialize_tool_result_for_model(name, bad_args, session_id=session_id),
+                    }
+                    if tc_id:
+                        tool_msg["tool_call_id"] = tc_id
+                    session.add_message(tool_msg)
                     continue
 
                 # Loop detection: feed the tool call. Detects consecutive repeats
@@ -1524,10 +1559,6 @@ class ChatOrchestrator:
                 file_path = args.get("file_path", "")
                 if file_path:
                     log_entry += f" on `{file_path}`"
-            elif name == "execute_command":
-                cmd = args.get("command", "")
-                if cmd:
-                    log_entry += f": `{cmd[:80]}`"
             elif name == "bash":
                 purpose = args.get("purpose", "")
                 if purpose:

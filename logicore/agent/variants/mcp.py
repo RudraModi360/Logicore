@@ -705,7 +705,7 @@ class MCPAgent(Agent):
         
         Args:
             user_input: The user's message
-            session_id: The session identifier (auto-generated if None)
+            session_id: The session identifier (reuses the "default" session if None)
             create_if_missing: Whether to create the session if it doesn't exist
             stream: Whether to stream the response
             streaming_funct: Callback for streaming tokens
@@ -716,7 +716,12 @@ class MCPAgent(Agent):
         """
         # Lazy initialize MCP servers on first chat if configured
         await self._lazy_init_mcp()
-        
+
+        # Stable default session (see Agent.chat): minting a new id per
+        # call would silently drop conversation history every turn.
+        if session_id is None:
+            session_id = "default"
+
         # Create session if missing
         if session_id not in self.sessions and create_if_missing:
             session = self.create_session(session_id)

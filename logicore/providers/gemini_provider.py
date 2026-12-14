@@ -1,6 +1,7 @@
 from typing import Optional, Dict, Any
 from .base import LLMProvider
 from logicore.config.settings import get_api_key
+from logicore.providers.utils import normalize_openai_base_url
 
 
 class GeminiProvider(LLMProvider):
@@ -23,14 +24,14 @@ class GeminiProvider(LLMProvider):
         if not self.api_key:
             raise ValueError("Gemini/Google API key is required.")
         
-        self.endpoint = endpoint
-        if endpoint:
-            # For custom endpoints, use http_options to set the base URL
-            from google.genai import types
-            http_options = types.HttpOptions(base_url=endpoint)
-            self.client = genai.Client(api_key=self.api_key, http_options=http_options)
-        else:
-            self.client = genai.Client(api_key=self.api_key)
+        self.endpoint = normalize_openai_base_url(endpoint)
+        # Bound every request (incl. streams) — previously unbounded, so a
+        # stalled Gemini stream could hang the agent forever.
+        from google.genai import types
+        http_options = types.HttpOptions(timeout=180_000)
+        if self.endpoint:
+            http_options = types.HttpOptions(base_url=self.endpoint, timeout=180_000)
+        self.client = genai.Client(api_key=self.api_key, http_options=http_options)
         self.setup_model_profile(model_config)
 
     def get_model_name(self) -> str:

@@ -743,7 +743,7 @@ def _get_shell_command(shell: str, command: str, cwd: str = None) -> list:
 
 # --- Schemas ---
 
-class ExecuteCommandParams(BaseModel):
+class _BashEngineParams(BaseModel):
     command: str = Field(
         ..., 
         description='Shell command to execute. Python code is auto-detected and handled via temp files.'
@@ -772,17 +772,6 @@ class ExecuteCommandParams(BaseModel):
         False,
         description='If True, run command in background and return immediately with process ID. Use list_processes/kill_process to manage.'
     )
-
-class ExecuteCodeParams(BaseModel):
-    code: str = Field(
-        ..., 
-        description='The Python code to execute. Must be valid, self-contained Python code.'
-    )
-    timeout: int = Field(
-        60, 
-        description='Max execution time in seconds (10-300). Minimum 10s to prevent premature termination.'
-    )
-
 
 def _stream_subprocess(
     cmd_list: list,
@@ -851,7 +840,7 @@ def _stream_subprocess(
 
 # --- Tools ---
 
-class ExecuteCommandTool(BaseTool):
+class _BashEngine(BaseTool):
     """
     Execute shell commands on the host OS.
     
@@ -866,17 +855,20 @@ class ExecuteCommandTool(BaseTool):
     The agent should:
     - Use native OS commands (dir on Windows, ls on Linux) OR
     - Use any OS commands - they will be auto-translated
-    - For complex Python, this tool auto-detects and handles it
-    - Or use code_execute tool explicitly for Python
+    - For complex Python, this engine auto-detects and handles it
+
+    Internal engine for SmartBashTool (the registered `bash` tool);
+    not exposed as a separate tool in the toolset.
     """
-    name = "execute_command"
+    # Internal engine backing SmartBashTool (the registered `bash` tool).
+    # Not registered/exposed as a separate tool.
+    name = "bash"
     description = (
         "Execute shell commands on the host OS. "
         "Auto-detects OS and translates commands between Unix/PowerShell syntax. "
-        "Python code is auto-detected and handled via temp files. "
-        "For explicit Python execution, use code_execute tool."
+        "Python code is auto-detected and handled via temp files."
     )
-    args_schema = ExecuteCommandParams
+    args_schema = _BashEngineParams
 
     def _run_python_code(self, code: str, cwd: str, timeout: int, ignore_error: bool) -> ToolResult:
         """Execute Python code by writing to a temp file."""
@@ -1014,74 +1006,6 @@ class ExecuteCommandTool(BaseTool):
                     error_msg += "\n  - cat (instead of Get-Content)"
             
             return ToolResult(success=False, error=error_msg)
-
-
-class CodeExecuteTool(BaseTool):
-    """
-    Execute Python code via temp file (avoids shell escaping issues).
-    
-    Use this tool for:
-    - Complex Python scripts
-    - Data processing with pandas/numpy
-    - Database operations
-    - Any code with multiple lines or complex string handling
-    
-    The code is written to a temp file and executed with the system Python.
-    """
-    name = "code_execute"
-    description = (
-        "Execute Python code via temp file. "
-        "Use for: complex scripts, data processing, database operations. "
-        "Handles escaping automatically."
-    )
-    args_schema = ExecuteCodeParams
-
-    def run(self, code: str, timeout: int = 60) -> ToolResult:
-        emitter = get_current_emitter()
-        try:
-            # Enforce minimum timeout to prevent premature termination
-            timeout = max(10, min(timeout, 300))
-            fd, tmp_path = tempfile.mkstemp(suffix='.py')
-            try:
-                os.chmod(tmp_path, 0o600)
-                with os.fdopen(fd, 'w', encoding='utf-8') as tmp:
-                    tmp.write(code)
-
-                returncode, stdout, stderr = _stream_subprocess(
-                    [sys.executable, '-u', tmp_path], None, timeout, emitter,
-                )
-
-                stdout = stdout.strip()
-                stderr = stderr.strip()
-                output_parts = []
-                if stdout:
-                    output_parts.append(f"STDOUT:\n{stdout}")
-                if stderr:
-                    output_parts.append(f"STDERR:\n{stderr}")
-                output = "\n".join(output_parts) if output_parts else "(No output)"
-
-                if returncode == 0:
-                    return ToolResult(success=True, content=output)
-                else:
-                    # Enhance error with diagnostic hints
-                    error_detail = f"Execution failed (Exit Code {returncode})"
-                    if returncode == -9 or returncode == 137:
-                        error_detail += "\nHINT: Process was killed (timeout or memory). Try increasing timeout or simplifying the code."
-                    elif returncode == 1 and not stderr:
-                        error_detail += "\nHINT: Script exited with error but no traceback was printed. Ensure exceptions are not silently caught."
-                    if not stderr and returncode != 0:
-                        error_detail += "\nHINT: No stderr output. The script may be catching exceptions internally. Add 'import traceback; traceback.print_exc()' to your except blocks."
-                    return ToolResult(
-                        success=False, 
-                        content=output, 
-                        error=error_detail
-                    )
-            finally:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-
-        except Exception as e:
-            return ToolResult(success=False, error=f"Failed to execute code: {e}")
 
 
 # --- Process Management Tools ---

@@ -60,9 +60,8 @@ _NETWORK_EGRESS_TOOLS = {
 # of any earlier decision in the session.
 _NON_CACHABLE_TOOLS = {
     "delete_file",
-    "execute_command",
-    "git_command",
-    "code_execute"
+    "bash",
+    "git_command"
 }
 
 
@@ -115,7 +114,7 @@ class ToolExecutor:
         # (backward-compatible default for interactive sessions).
         self.approval_timeout: Optional[float] = approval_timeout
 
-        # Propagate to child processes: when a bash/execute_command tool spawns
+        # Propagate to child processes: when a bash tool spawns
         # a subprocess that creates its own Agent, the child picks this up via
         # os.environ so its ToolExecutor also gets a timeout instead of hanging
         # on input() forever.

@@ -16,7 +16,23 @@ from .base import (
     _convert_local_images_to_base64,
     _normalize_openai_tool_calls,
     _accumulate_openai_stream_tool_calls,
+    _queue_stream,
+    _normalize_usage_obj,
+    ProviderEndpointError,
+    _openai_compat_capabilities,
+    _create_with_param_retry,
+    _to_endpoint_error,
 )
+
+
+def _azure_supports_stream_options(provider) -> bool:
+    """Azure OpenAI only accepts `stream_options` from 2023-09-01-preview on."""
+    declared = getattr(provider, "supports_stream_options", None)
+    if isinstance(declared, bool):
+        return declared
+    api_version = str(getattr(provider, "api_version", "") or "")
+    date_part = api_version.split("-")[0]
+    return date_part >= "2023-09-01" if date_part else False
 
 
 class AzureGateway(ProviderGateway):
@@ -39,15 +55,20 @@ class AzureGateway(ProviderGateway):
     async def _chat_openai(self, messages, tools=None, max_tokens=None) -> NormalizedMessage:
         messages = _convert_local_images_to_base64(messages)
         deployment = getattr(self.provider, "deployment_name", self.model_name)
+        caps = _openai_compat_capabilities(self.provider)
         kwargs = {"model": deployment, "messages": messages}
         if tools:
             kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
+            if caps["tool_choice"]:
+                kwargs["tool_choice"] = "auto"
         if max_tokens:
-            kwargs["max_tokens"] = max_tokens
+            kwargs[caps["max_tokens_param"]] = max_tokens
 
         if self.provider.client:
-            response = self.provider.client.chat.completions.create(**kwargs)
+            response = _create_with_param_retry(
+                self.provider.client.chat.completions.create, kwargs,
+                provider=self.provider, model=deployment, label="azure chat",
+            )
             msg = response.choices[0].message
             normalized_tool_calls = _normalize_openai_tool_calls(getattr(msg, "tool_calls", None))
             content = getattr(msg, "content", "") or ""
@@ -89,40 +110,54 @@ class AzureGateway(ProviderGateway):
         
         messages = _convert_local_images_to_base64(messages)
         deployment = getattr(self.provider, "deployment_name", self.model_name)
-        kwargs = {"model": deployment, "messages": messages, "stream": True, "stream_options": {"include_usage": True}}
+        caps = _openai_compat_capabilities(self.provider)
+        kwargs = {"model": deployment, "messages": messages, "stream": True}
+        if _azure_supports_stream_options(self.provider):
+            kwargs["stream_options"] = {"include_usage": True}
         if tools:
             kwargs["tools"] = tools
+            if caps["tool_choice"]:
+                kwargs["tool_choice"] = "auto"
         if max_tokens:
-            kwargs["max_tokens"] = max_tokens
+            kwargs[caps["max_tokens_param"]] = max_tokens
 
         # Use thread-based streaming for reliability (OpenAI SDK sync streaming blocks event loop)
         q = queue.Queue()
-        
+
         def worker():
             try:
-                stream = self.provider.client.chat.completions.create(**kwargs)
+                stream = _create_with_param_retry(
+                    self.provider.client.chat.completions.create, kwargs,
+                    provider=self.provider, model=deployment, label="azure stream",
+                )
                 for chunk in stream:
                     q.put(("chunk", chunk))
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage is not None:
+                        q.put(("usage", chunk_usage))
                 q.put(("done", None))
-            except Exception as e:
+            except ProviderEndpointError as e:
                 q.put(("error", e))
+            except Exception as e:
+                q.put(("error", _to_endpoint_error(e, self.provider, deployment)))
 
         threading.Thread(target=worker, daemon=True).start()
 
         accumulated = ""
         tool_call_chunks = {}
+        finish_reason = None
+        final_usage = None
 
-        while True:
-            try:
-                msg_type, data = q.get(timeout=60)
-                if msg_type == "done":
-                    break
-                if msg_type == "error":
-                    raise data
+        async for msg_type, data in _queue_stream(q, on_event):
+                if msg_type == "usage":
+                    final_usage = data
+                    continue
 
                 chunk = data
                 if not chunk or not hasattr(chunk, "choices") or not chunk.choices:
                     continue
+                if chunk.choices[0].finish_reason:
+                    finish_reason = chunk.choices[0].finish_reason
                 delta = chunk.choices[0].delta
 
                 if hasattr(delta, "reasoning_content") and delta.reasoning_content:
@@ -155,44 +190,13 @@ class AzureGateway(ProviderGateway):
                                     {"call_id": tc.id, "name": tool_call_chunks[idx]["name"], "args_delta": tc.function.arguments},
                                 )
 
-            except queue.Empty:
-                break
-
         tool_calls = _accumulate_openai_stream_tool_calls(tool_call_chunks)
         if not accumulated and not tool_calls:
             raise ValueError("Azure OpenAI-compatible stream ended with no content or tool calls")
 
-        usage = None
-        try:
-            final_usage = getattr(stream, "usage", None) if "stream" in dir() else None
-            if final_usage and hasattr(final_usage, "prompt_tokens"):
-                usage = {}
-                for attr in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    val = getattr(final_usage, attr, None)
-                    if val is not None:
-                        usage[attr] = val
-                details = getattr(final_usage, "prompt_tokens_details", None)
-                if details:
-                    pd = {}
-                    for dattr in ("cached_tokens", "cache_write_tokens", "reasoning_tokens"):
-                        dval = getattr(details, dattr, None)
-                        if dval is not None:
-                            pd[dattr] = dval
-                    if pd:
-                        usage["prompt_tokens_details"] = pd
-                out_details = getattr(final_usage, "output_tokens_details", None)
-                if not out_details:
-                    out_details = getattr(final_usage, "completion_tokens_details", None)
-                if out_details:
-                    od = {}
-                    odr = getattr(out_details, "reasoning_tokens", None)
-                    if odr is not None:
-                        od["reasoning_tokens"] = odr
-                    if od:
-                        usage["output_tokens_details"] = od
-                _gateway_debug(self, f"chat_stream usage: {usage}")
-        except Exception:
-            pass
+        usage = _normalize_usage_obj(final_usage)
+        if usage:
+            _gateway_debug(self, f"chat_stream usage: {usage}")
 
         _gateway_debug(self, f"chat_stream response: content_len={len(accumulated)}, tool_calls={len(tool_calls)}")
         return NormalizedMessage(
@@ -200,6 +204,7 @@ class AzureGateway(ProviderGateway):
             content=accumulated,
             tool_calls=tool_calls,
             usage=usage,
+            finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"),
         )
 
     async def _chat_inference_http(self, messages, tools=None) -> NormalizedMessage:
@@ -218,7 +223,15 @@ class AzureGateway(ProviderGateway):
 
         async with httpx.AsyncClient() as client:
             resp = await client.post(url, headers=headers, json=payload, timeout=60)
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                snippet = " ".join(resp.text.split())[:500]
+                raise ProviderEndpointError(
+                    "azure inference endpoint request failed",
+                    status_code=resp.status_code,
+                    body_snippet=snippet or None,
+                    endpoint=ep,
+                    model=deployment,
+                )
             data = resp.json()
             msg = data["choices"][0]["message"]
 
@@ -246,7 +259,18 @@ class AzureGateway(ProviderGateway):
             kwargs["tools"] = self._format_tools_anthropic(tools)
 
         loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(None, lambda: self.provider.client.messages.create(**kwargs))
+        try:
+            response = await loop.run_in_executor(
+                None,
+                lambda: _create_with_param_retry(
+                    self.provider.client.messages.create, kwargs,
+                    provider=self.provider, model=kwargs["model"], label="azure anthropic chat",
+                ),
+            )
+        except ProviderEndpointError:
+            raise
+        except Exception as e:
+            raise _to_endpoint_error(e, self.provider, kwargs["model"]) from e
 
         content = "".join([b.text for b in response.content if hasattr(b, "text")])
         tool_calls = []
@@ -279,7 +303,9 @@ class AzureGateway(ProviderGateway):
         system_content, anthropic_msgs = self._format_for_anthropic(messages)
         deployment = getattr(self.provider, "deployment_name", self.model_name)
 
-        kwargs = {"model": deployment, "messages": anthropic_msgs, "max_tokens": max_tokens or 4096, "system": system_content}
+        kwargs = {"model": deployment, "messages": anthropic_msgs, "max_tokens": max_tokens or 4096}
+        if system_content:
+            kwargs["system"] = system_content
         if tools:
             kwargs["tools"] = self._format_tools_anthropic(tools)
 
@@ -293,23 +319,21 @@ class AzureGateway(ProviderGateway):
                         q.put(("event", event))
                     final_message_holder[0] = stream.get_final_message()
                 q.put(("done", None))
-            except Exception as e:
+            except ProviderEndpointError as e:
                 q.put(("error", e))
+            except Exception as e:
+                q.put(("error", _to_endpoint_error(e, self.provider, deployment)))
 
         threading.Thread(target=worker, daemon=True).start()
 
         acc_text = ""
         acc_tools = []
+        finish_reason = None
 
-        while True:
-            try:
-                msg_type, data = q.get(timeout=60)
-                if msg_type == "done":
-                    break
-                if msg_type == "error":
-                    raise data
-
+        async for msg_type, data in _queue_stream(q, on_event):
                 event = data
+                if event.type == "message_delta" and hasattr(event.delta, "stop_reason"):
+                    finish_reason = event.delta.stop_reason
                 if event.type == "content_block_delta" and hasattr(event.delta, "text"):
                     acc_text += event.delta.text
                     await _dispatch_stream_text(on_token, event.delta.text)
@@ -329,9 +353,6 @@ class AzureGateway(ProviderGateway):
                             on_event, "tool_call_chunk",
                             {"call_id": acc_tools[-1]["id"], "name": acc_tools[-1]["name"], "args_delta": event.delta.partial_json},
                         )
-            except queue.Empty:
-                break
-
         tool_calls = []
         for t in acc_tools:
             # Parse JSON string arguments into objects
@@ -364,7 +385,13 @@ class AzureGateway(ProviderGateway):
         except Exception:
             pass
 
-        return NormalizedMessage(role="assistant", content=acc_text, tool_calls=tool_calls, usage=usage)
+        if not finish_reason:
+            _fm = final_message_holder[0]
+            finish_reason = getattr(_fm, "stop_reason", None) if _fm is not None else None
+        return NormalizedMessage(
+            role="assistant", content=acc_text, tool_calls=tool_calls, usage=usage,
+            finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"),
+        )
 
     def _format_for_anthropic(self, messages):
         from logicore.providers.utils import extract_content

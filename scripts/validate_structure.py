@@ -90,7 +90,7 @@ try:
     tool_classes = [
         "ReadFileTool", "CreateFileTool", "EditFileTool", "DeleteFileTool",
         "ListFilesTool", "SearchFilesTool", "FastGrepTool",
-        "ExecuteCommandTool", "CodeExecuteTool",
+        "_BashEngine",
         "WebSearchTool", "UrlFetchTool", "ImageSearchTool",
         "GitCommandTool",
         "ReadDocumentTool", "ConvertDocumentTool",
@@ -109,8 +109,7 @@ try:
         "ListFilesTool": "logicore.tools.filesystem",
         "SearchFilesTool": "logicore.tools.filesystem",
         "FastGrepTool": "logicore.tools.filesystem",
-        "ExecuteCommandTool": "logicore.tools.execution",
-        "CodeExecuteTool": "logicore.tools.execution",
+        "_BashEngine": "logicore.tools.execution",
         "WebSearchTool": "logicore.tools.web",
         "UrlFetchTool": "logicore.tools.web",
         "ImageSearchTool": "logicore.tools.web",

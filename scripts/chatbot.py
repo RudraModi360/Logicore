@@ -300,7 +300,7 @@ class Chatbot:
         "You are operating inside an isolated sandbox environment.\n"
         "All file operations and commands execute in: {sandbox_dir}\n"
         "Rules:\n"
-        "- Use working_directory=\"{sandbox_dir}\" when calling execute_command\n"
+        "- Use workdir=\"{sandbox_dir}\" when calling bash\n"
         "- Use file paths relative to this sandbox directory\n"
         "- List files with directory=\"{sandbox_dir}\"\n"
         "- Read/Write files using paths relative to this directory\n"
@@ -312,7 +312,7 @@ class Chatbot:
     # Tools that access the filesystem or execute system commands
     SANDBOX_SENSITIVE_TOOLS = {
         "read_file", "write_file", "edit_file", "create_file", "delete_file",
-        "execute_command", "code_execute", "git_command",
+        "bash", "git_command",
         "read_document", "convert_document",
     }
 
@@ -811,7 +811,7 @@ class Chatbot:
             "fast_grep": {"pattern": "class", "include": "*.py", "directory": "."},
             "web_search": {"query": "Python programming language"},
             "url_fetch": {"url": "https://example.com"},
-            "execute_command": {"command": "echo 'hello from logicore'"},
+            "bash": {"command": "echo 'hello from logicore'"},
             "git_command": {"command": "status"},
         }
 

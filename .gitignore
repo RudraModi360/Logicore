@@ -104,3 +104,5 @@ gemini-cli (1)
 prob-sol/
 traces/
 prompts/
+# Experiment context transcripts/debug (workspace-local)
+context_experiment/

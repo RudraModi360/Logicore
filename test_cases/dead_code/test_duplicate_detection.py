@@ -84,7 +84,7 @@ KNOWN_HIERARCHIES: dict[str, set[str]] = {
     "BaseTool": {
         "ReadFileTool", "CreateFileTool", "EditFileTool", "DeleteFileTool",
         "ListFilesTool", "SearchFilesTool", "FastGrepTool",
-        "ExecuteCommandTool", "CodeExecuteTool", "ListProcessesTool",
+        "_BashEngine", "ListProcessesTool",
         "KillProcessTool", "GetProcessInfoTool", "GetProcessOutputTool",
         "TailProcessOutputTool", "WatchProcessTool",
         "WebSearchTool", "UrlFetchTool", "ImageSearchTool",

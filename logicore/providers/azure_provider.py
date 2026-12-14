@@ -3,6 +3,7 @@ from typing import Optional, Dict, Any
 from .base import LLMProvider
 from logicore.config.settings import get_api_key
 from logicore.config.env import _raw
+from logicore.providers.utils import extract_openai_capabilities
 
 logger = logging.getLogger("logicore.providers.azure")
 
@@ -34,10 +35,22 @@ class AzureProvider(LLMProvider):
         model_config: Optional[Dict[str, Any]] = None,
         **kwargs
     ):
+        if not model_name:
+            raise ValueError(
+                "Azure deployment/model_name is required (for Azure OpenAI this "
+                "is the deployment name, sent verbatim as the request model)."
+            )
         self.deployment_name = model_name
+        self.model_name = model_name
         self.api_key = api_key or get_api_key("azure")
         self.endpoint = (endpoint or _raw("AZURE_ENDPOINT") or _raw("AZURE_OPENAI_ENDPOINT", "")).rstrip("/")
+        caps, kwargs = extract_openai_capabilities(kwargs, model_config)
         self.kwargs = kwargs
+        # Capability declarations for AzureGateway. `supports_stream_options`
+        # None means "derive from api_version" (>= 2023-09-01-preview) there.
+        self.supports_stream_options = caps.get("supports_stream_options", None)
+        self.supports_tool_choice = caps.get("supports_tool_choice", True)
+        self.max_tokens_param = caps.get("max_tokens_param", "max_tokens")
 
         if not self.api_key:
             raise ValueError("Azure API key is required. Provide api_key or set AZURE_API_KEY env var.")
@@ -88,7 +101,7 @@ class AzureProvider(LLMProvider):
                 if "/v1" in base_url:
                     base_url = base_url.split("/v1")[0]
                 base_url = base_url.rstrip("/")
-                self.client = AnthropicFoundry(api_key=self.api_key, base_url=base_url)
+                self.client = AnthropicFoundry(api_key=self.api_key, base_url=base_url, timeout=120.0)
             except ImportError:
                 logger.warning("Anthropic SDK not installed. Claude deployments may fail.")
 

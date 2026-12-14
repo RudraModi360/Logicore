@@ -45,15 +45,18 @@ class TestTempFilePermissions:
 
     def test_execution_tool_sets_chmod_600(self):
         """
-        Verify that _run_python_code and CodeExecuteTool.run call
+        Verify that the bash tool's python-code path
+        (_BashEngine._run_python_code) calls
         os.chmod(tmp_path, 0o600) after creating temp files.
+        (The separate code_execute tool was removed; bash is the
+        only execution tool and reuses this path.)
         """
         source = _read_source("tools/execution.py")
         assert "0o600" in source, (
             "execution.py must set temp file permissions to 0o600"
         )
-        assert source.count("0o600") >= 2, (
-            "Both ExecuteCommandTool and CodeExecuteTool must call os.chmod with 0o600"
+        assert source.count("0o600") >= 1, (
+            "_BashEngine._run_python_code must call os.chmod with 0o600"
         )
 
     def test_execution_tool_uses_mkstemp(self):

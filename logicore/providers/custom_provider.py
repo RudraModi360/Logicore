@@ -2,6 +2,7 @@ from typing import Optional, Dict, Any
 from .base import LLMProvider, ProviderCapability
 from logicore.config.settings import get_api_key
 from logicore.config.env import _raw
+from logicore.providers.utils import extract_openai_capabilities, normalize_openai_base_url
 
 
 class CustomProvider(LLMProvider):
@@ -74,6 +75,12 @@ class CustomProvider(LLMProvider):
                 "endpoint is required. Pass it directly or set "
                 "CUSTOM_PROVIDER_ENDPOINT / CUSTOM_MODEL_ENDPOINT env var."
             )
+        # Normalize once (strip a pasted /chat/completions suffix etc.) and
+        # detect Ollama from the *resolved* endpoint — including env-sourced
+        # values, which the previous check (on the raw argument) missed.
+        self.endpoint = normalize_openai_base_url(self.endpoint)
+        ep_lower = self.endpoint.lower()
+        self._is_ollama = "11434" in ep_lower or "ollama" in ep_lower
 
         # Context window for context management (optional, auto-detected if not set)
         self.context_window = (
@@ -81,6 +88,18 @@ class CustomProvider(LLMProvider):
             or int(_raw("CUSTOM_PROVIDER_CTX_WINDOW", "0"))
             or None
         )
+
+        # Capability declarations: generic compatible servers reject
+        # `stream_options` / `tool_choice` / Responses-API terms unless they
+        # explicitly support them, so all of these default OFF here and are
+        # only sent when declared (constructor kwargs or model_config keys:
+        # supports_stream_options / supports_tool_choice /
+        # supports_responses_api / max_tokens_param).
+        caps, kwargs = extract_openai_capabilities(kwargs, model_config)
+        self.supports_stream_options = caps.get("supports_stream_options", False)
+        self.supports_tool_choice = caps.get("supports_tool_choice", False)
+        self.supports_responses_api = caps.get("supports_responses_api", False)
+        self.max_tokens_param = caps.get("max_tokens_param", "max_tokens")
 
         # Build the OpenAI client pointed at the custom server.
         # Some local servers accept any API key, so we default to "not-needed".
@@ -90,12 +109,6 @@ class CustomProvider(LLMProvider):
             timeout=120.0,  # 2-minute timeout to prevent indefinite hangs
             **kwargs,
         )
-
-        # Detect Ollama endpoints for compatibility adjustments
-        self._is_ollama = False
-        if endpoint:
-            ep_lower = endpoint.lower()
-            self._is_ollama = "11434" in ep_lower or "ollama" in ep_lower
 
         self.setup_model_profile(model_config)
 

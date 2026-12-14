@@ -6,7 +6,7 @@ used by all provider gateways.
 """
 
 from abc import ABC, abstractmethod
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional, Callable, Tuple
 import asyncio
 import inspect
 import logging
@@ -26,7 +26,7 @@ class NormalizedMessage:
 
     def __init__(self, role: str, content: str = "", tool_calls: List[Dict[str, Any]] = None,
                  name: str = None, tool_call_id: str = None, extra: Dict[str, Any] = None,
-                 usage: Optional[Dict[str, Any]] = None):
+                 usage: Optional[Dict[str, Any]] = None, finish_reason: Optional[str] = None):
         self.role = role
         self.content = content
         self.tool_calls = tool_calls or []
@@ -34,6 +34,7 @@ class NormalizedMessage:
         self.tool_call_id = tool_call_id
         self.extra = extra or {}
         self.usage = usage
+        self.finish_reason = finish_reason
 
     def to_dict(self) -> Dict[str, Any]:
         result = {"role": self.role, "content": self.content}
@@ -43,6 +44,8 @@ class NormalizedMessage:
             result["name"] = self.name
         if self.tool_call_id:
             result["tool_call_id"] = self.tool_call_id
+        if self.finish_reason:
+            result["finish_reason"] = self.finish_reason
         if self.extra:
             result.update(self.extra)
         return result
@@ -119,6 +122,323 @@ async def _dispatch_event(on_event, type: str, data: Dict[str, Any]) -> None:
     except Exception as exc:
         # Isolation: a failing consumer must not crash the provider stream.
         logger.warning("on_event callback raised %s: %s", type(exc).__name__, exc)
+
+
+# ---------------------------------------------------------------------------
+# Stream liveness: heartbeat + idle timeout
+#
+# Provider streams run in worker threads feeding a sync ``queue.Queue`` (or,
+# for Gemini, a true async iterator). The previous pattern — a blocking
+# ``q.get(timeout=60)`` inside ``async def`` — froze the event loop for the
+# whole inter-chunk gap and then silently truncated the reply on timeout.
+# These helpers wait without blocking the loop, emit a ``heartbeat`` event
+# while the model is quiet (so consumers can tell "thinking" from "dead"),
+# and raise ``StreamIdleTimeout`` after a long total silence instead of
+# returning partial content as if complete.
+# ---------------------------------------------------------------------------
+
+STREAM_IDLE_TIMEOUT_SECONDS = 180.0
+STREAM_HEARTBEAT_INTERVAL_SECONDS = 15.0
+
+
+class StreamIdleTimeout(TimeoutError):
+    """A provider stream produced no chunk within the idle-timeout budget."""
+
+
+async def _queue_stream(q, on_event=None, *, idle_timeout: float = STREAM_IDLE_TIMEOUT_SECONDS,
+                        heartbeat_interval: float = STREAM_HEARTBEAT_INTERVAL_SECONDS):
+    """Yield ``(msg_type, data)`` items from a sync queue fed by a worker thread.
+
+    Stops cleanly on ``("done", None)``; re-raises ``("error", exc)`` payloads;
+    raises :class:`StreamIdleTimeout` after ``idle_timeout`` seconds without
+    any item (emitting ``heartbeat`` events meanwhile).
+    """
+    import queue as _queue
+
+    while True:
+        get_task = asyncio.ensure_future(asyncio.to_thread(q.get, True, idle_timeout))
+        waited = 0.0
+        while True:
+            done, _pending = await asyncio.wait({get_task}, timeout=heartbeat_interval)
+            if done:
+                break
+            waited += heartbeat_interval
+            await _dispatch_event(on_event, "heartbeat", {"idle_seconds": waited})
+            if waited >= idle_timeout:
+                get_task.cancel()
+                raise StreamIdleTimeout(
+                    f"stream idle timeout: no chunk for {idle_timeout:.0f}s"
+                )
+        try:
+            msg_type, data = get_task.result()
+        except _queue.Empty:
+            raise StreamIdleTimeout(
+                f"stream idle timeout: no chunk for {idle_timeout:.0f}s"
+            ) from None
+        if msg_type == "error":
+            raise data
+        if msg_type == "done":
+            return
+        yield msg_type, data
+
+
+async def _async_iter_stream(aiter, on_event=None, *, idle_timeout: float = STREAM_IDLE_TIMEOUT_SECONDS,
+                             heartbeat_interval: float = STREAM_HEARTBEAT_INTERVAL_SECONDS):
+    """Yield items from an async iterator with heartbeat/idle-timeout handling."""
+    iterator = aiter.__aiter__()
+    while True:
+        next_task = asyncio.ensure_future(anext(iterator))
+        waited = 0.0
+        while True:
+            done, _pending = await asyncio.wait({next_task}, timeout=heartbeat_interval)
+            if done:
+                break
+            waited += heartbeat_interval
+            await _dispatch_event(on_event, "heartbeat", {"idle_seconds": waited})
+            if waited >= idle_timeout:
+                next_task.cancel()
+                try:
+                    await next_task
+                except BaseException:
+                    pass
+                raise StreamIdleTimeout(
+                    f"stream idle timeout: no chunk for {idle_timeout:.0f}s"
+                )
+        try:
+            item = next_task.result()
+        except StopAsyncIteration:
+            return
+        yield item
+
+
+def _normalize_usage_obj(final_usage) -> Optional[Dict[str, Any]]:
+    """Normalize an SDK usage object (or dict) to the canonical usage dict."""
+    if final_usage is None:
+        return None
+    if isinstance(final_usage, dict):
+        raw = final_usage
+        usage: Dict[str, Any] = {}
+        for src, dst in (("prompt_tokens", "prompt_tokens"), ("input_tokens", "prompt_tokens"),
+                         ("completion_tokens", "completion_tokens"), ("output_tokens", "completion_tokens"),
+                         ("total_tokens", "total_tokens")):
+            if raw.get(src) is not None and dst not in usage:
+                usage[dst] = raw[src]
+        details = raw.get("prompt_tokens_details") or raw.get("input_tokens_details") or {}
+        if isinstance(details, dict) and details:
+            usage["prompt_tokens_details"] = {
+                k: details[k] for k in ("cached_tokens", "cache_write_tokens", "reasoning_tokens")
+                if details.get(k) is not None
+            }
+        out_details = raw.get("completion_tokens_details") or raw.get("output_tokens_details") or {}
+        if isinstance(out_details, dict) and out_details.get("reasoning_tokens") is not None:
+            usage["output_tokens_details"] = {"reasoning_tokens": out_details["reasoning_tokens"]}
+        return usage or None
+    usage = {}
+    for src, dst in (("prompt_tokens", "prompt_tokens"), ("input_tokens", "prompt_tokens"),
+                     ("completion_tokens", "completion_tokens"), ("output_tokens", "completion_tokens"),
+                     ("total_tokens", "total_tokens")):
+        val = getattr(final_usage, src, None)
+        if val is not None and dst not in usage:
+            usage[dst] = val
+    for attr in ("prompt_tokens_details", "input_tokens_details"):
+        details = getattr(final_usage, attr, None)
+        if details is not None:
+            pd = {}
+            for dattr in ("cached_tokens", "cache_write_tokens", "reasoning_tokens"):
+                dval = getattr(details, dattr, None)
+                if dval is not None:
+                    pd[dattr] = dval
+            if pd:
+                usage["prompt_tokens_details"] = pd
+            break
+    for attr in ("completion_tokens_details", "output_tokens_details"):
+        out_details = getattr(final_usage, attr, None)
+        if out_details is not None:
+            odr = getattr(out_details, "reasoning_tokens", None)
+            if odr is not None:
+                usage["output_tokens_details"] = {"reasoning_tokens": odr}
+            break
+    return usage or None
+
+
+# ---------------------------------------------------------------------------
+# Endpoint capability declaration + honest endpoint errors
+#
+# Generic OpenAI-compatible servers (llama.cpp, vLLM, LM Studio, NIM, …)
+# reject OpenAI-specific request fields (`stream_options`, `tool_choice`,
+# `max_completion_tokens`, …) with a 400 naming the offending field. The
+# gateway therefore (a) only sends fields the provider declared support
+# for, and (b) for undeclared endpoints, retries once without/renaming the
+# rejected field instead of failing the turn. Tools/messages/model are
+# never silently altered. All other endpoint HTTP failures surface as
+# ProviderEndpointError carrying status + response-body snippet, so a
+# rejection reads as "400: <server's own words>" rather than a generic
+# empty-response error.
+# ---------------------------------------------------------------------------
+
+
+class ProviderEndpointError(RuntimeError):
+    """An endpoint HTTP failure, with status and the server's own words."""
+
+    def __init__(self, message: str, *, status_code: Optional[int] = None,
+                 body_snippet: Optional[str] = None, endpoint: Optional[str] = None,
+                 model: Optional[str] = None):
+        self.status_code = status_code
+        self.body_snippet = body_snippet
+        self.endpoint = endpoint
+        self.model = model
+        bits = [message]
+        if status_code is not None:
+            bits.append(f"status={status_code}")
+        if endpoint:
+            bits.append(f"endpoint={endpoint}")
+        if model:
+            bits.append(f"model={model}")
+        if body_snippet:
+            bits.append(f"body: {body_snippet}")
+        super().__init__("; ".join(bits))
+
+
+def _endpoint_error_info(exc: BaseException) -> Tuple[Optional[int], str]:
+    """Extract (status_code, body_text) from common SDK/HTTP exceptions."""
+    status: Optional[int] = None
+    body = ""
+    for attr in ("status_code", "status"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int):
+            status = val
+            break
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        rstatus = getattr(response, "status_code", None)
+        if isinstance(rstatus, int):
+            status = rstatus
+    raw_body = getattr(exc, "body", None)
+    if isinstance(raw_body, dict):
+        try:
+            import json as _json
+
+            body = _json.dumps(raw_body, default=str)
+        except Exception:
+            body = str(raw_body)
+    elif raw_body:
+        body = str(raw_body)
+    if not body and response is not None:
+        rtext = getattr(response, "text", None)
+        if isinstance(rtext, str) and rtext:
+            body = rtext
+    if not body:
+        body = str(exc)
+    snippet = " ".join(body.split())[:500]
+    return status, snippet
+
+
+def _to_endpoint_error(exc: BaseException, provider=None, model: Optional[str] = None) -> ProviderEndpointError:
+    if isinstance(exc, ProviderEndpointError):
+        return exc
+    status, snippet = _endpoint_error_info(exc)
+    endpoint = getattr(provider, "endpoint", None)
+    if not isinstance(endpoint, str):
+        endpoint = None
+    return ProviderEndpointError(
+        f"endpoint request failed ({type(exc).__name__})",
+        status_code=status,
+        body_snippet=snippet or None,
+        endpoint=endpoint,
+        model=model or getattr(provider, "model_name", None),
+    )
+
+
+def _declared_bool(provider, name: str) -> Optional[bool]:
+    val = getattr(provider, name, None)
+    return val if isinstance(val, bool) else None
+
+
+def _openai_compat_capabilities(provider) -> Dict[str, Any]:
+    """Resolve which OpenAI-flavored request fields an endpoint declared.
+
+    Explicit provider attributes (``supports_stream_options`` etc.) win.
+    Otherwise only the first-party OpenAI/Groq endpoints are assumed to
+    support the extra fields; every other endpoint (custom/compatible)
+    gets the minimal field set. ``_is_ollama`` (legacy flag) forces
+    ``stream_options`` off.
+    """
+    name = str(getattr(provider, "provider_name", "") or "").lower()
+    endpoint = getattr(provider, "endpoint", None)
+    if not isinstance(endpoint, str):
+        endpoint = None
+    official_openai = name == "openai" and (not endpoint or "api.openai.com" in endpoint.lower())
+    official_groq = name == "groq" and (not endpoint or "api.groq.com" in endpoint.lower())
+
+    stream_options = _declared_bool(provider, "supports_stream_options")
+    if stream_options is None:
+        stream_options = bool(
+            (official_openai or official_groq)
+            and getattr(provider, "_is_ollama", False) is not True
+        )
+
+    tool_choice = _declared_bool(provider, "supports_tool_choice")
+    if tool_choice is None:
+        tool_choice = bool(official_openai or official_groq or name == "azure")
+
+    responses_api = _declared_bool(provider, "supports_responses_api")
+    if responses_api is None:
+        responses_api = official_groq
+
+    max_tokens_param = getattr(provider, "max_tokens_param", None)
+    if max_tokens_param not in ("max_tokens", "max_completion_tokens"):
+        max_tokens_param = "max_tokens"
+
+    return {
+        "stream_options": stream_options,
+        "tool_choice": tool_choice,
+        "responses_api": responses_api,
+        "max_tokens_param": max_tokens_param,
+    }
+
+
+def _create_with_param_retry(create_fn, kwargs: Dict[str, Any], *, provider=None,
+                             model: Optional[str] = None, label: str = "endpoint"):
+    """Call ``create_fn(**kwargs)``, stripping/renaming fields a 400 rejects.
+
+    Only transport-ish optional fields are ever adjusted
+    (``stream_options``, ``tool_choice``, ``max_tokens`` ⇄
+    ``max_completion_tokens``, ``max_output_tokens``); tools, messages and
+    model are never altered. Non-400 or unrecognized-parameter failures
+    raise :class:`ProviderEndpointError` with status + body snippet.
+    """
+    attempt_kwargs = dict(kwargs)
+    last_exc: Optional[BaseException] = None
+    for _attempt in range(4):
+        try:
+            return create_fn(**attempt_kwargs)
+        except Exception as exc:  # noqa: BLE001 - reclassified below
+            last_exc = exc
+            _status, snippet = _endpoint_error_info(exc)
+            text = f"{exc} {snippet}".lower()
+            adjusted: Optional[str] = None
+            if "stream_options" in attempt_kwargs and "stream_options" in text:
+                attempt_kwargs.pop("stream_options")
+                adjusted = "stream_options"
+            elif "tool_choice" in attempt_kwargs and "tool_choice" in text:
+                attempt_kwargs.pop("tool_choice")
+                adjusted = "tool_choice"
+            elif "max_completion_tokens" in attempt_kwargs and "max_completion_tokens" in text:
+                attempt_kwargs["max_tokens"] = attempt_kwargs.pop("max_completion_tokens")
+                adjusted = "max_completion_tokens->max_tokens"
+            elif "max_tokens" in attempt_kwargs and "max_tokens" in text:
+                attempt_kwargs["max_completion_tokens"] = attempt_kwargs.pop("max_tokens")
+                adjusted = "max_tokens->max_completion_tokens"
+            elif "max_output_tokens" in attempt_kwargs and "max_output_tokens" in text:
+                attempt_kwargs.pop("max_output_tokens")
+                adjusted = "max_output_tokens"
+            if adjusted is None:
+                raise _to_endpoint_error(exc, provider, model) from exc
+            logger.warning(
+                "[%s] endpoint rejected %s (400); retrying adjusted (%s)",
+                label, adjusted.split("->")[0], adjusted,
+            )
+    raise _to_endpoint_error(last_exc, provider, model)  # type: ignore[arg-type]
 
 
 async def _dispatch_stream_text(on_token, text: str):

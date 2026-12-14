@@ -13,6 +13,11 @@ from .base import (
     _dispatch_stream_text,
     _dispatch_stream_reasoning,
     _dispatch_event,
+    STREAM_IDLE_TIMEOUT_SECONDS,
+    STREAM_HEARTBEAT_INTERVAL_SECONDS,
+    StreamIdleTimeout,
+    ProviderEndpointError,
+    _to_endpoint_error,
 )
 
 
@@ -189,8 +194,10 @@ class OllamaGateway(ProviderGateway):
             if options:
                 kwargs["options"] = options
 
-            # Keep model resident for KV-cache reuse across turns
-            kwargs["keep_alive"] = getattr(self, "keep_alive", -1)
+            # Keep model resident for KV-cache reuse across turns (only when
+            # the endpoint declared keep_alive support; old servers reject it)
+            if getattr(self.provider, "supports_keep_alive", True) is not False:
+                kwargs["keep_alive"] = getattr(self, "keep_alive", -1)
 
             # Enable thinking if configured
             think = getattr(self, "think", None)
@@ -288,7 +295,9 @@ class OllamaGateway(ProviderGateway):
                     raise ValueError(f"Ollama error: {e}. Try a different model or check Ollama is running.")
             if ("support" in error_msg and "image" in error_msg) or "must be a string" in error_msg:
                 raise ValueError("Model does not support image/media input. Please remove media from your request.") from e
-            raise
+            if isinstance(e, ProviderEndpointError):
+                raise
+            raise _to_endpoint_error(e, self.provider, self.model_name) from e
 
     async def chat_stream(self, messages, tools=None, on_token=None, on_event=None, max_tokens=None) -> NormalizedMessage:
         filtered, has_images = self._prepare_messages(messages)
@@ -331,7 +340,8 @@ class OllamaGateway(ProviderGateway):
                     kwargs["options"] = options
                 
                 # Keep model resident for KV-cache reuse across turns
-                kwargs["keep_alive"] = getattr(self, "keep_alive", -1)
+                if getattr(self.provider, "supports_keep_alive", True) is not False:
+                    kwargs["keep_alive"] = getattr(self, "keep_alive", -1)
 
                 # Enable thinking if configured
                 if think is not None:
@@ -365,6 +375,10 @@ class OllamaGateway(ProviderGateway):
                             stream_usage["prompt_tokens_details"] = {"cached_tokens": cc}
                         if "prompt_tokens" in stream_usage and "completion_tokens" in stream_usage:
                             stream_usage["total_tokens"] = stream_usage["prompt_tokens"] + stream_usage["completion_tokens"]
+
+                    _dr = chunk.get("done_reason") if isinstance(chunk, dict) else getattr(chunk, "done_reason", None)
+                    if _dr:
+                        result_holder["finish_reason"] = str(_dr)
 
                     if msg is not None:
                         token = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
@@ -408,9 +422,28 @@ class OllamaGateway(ProviderGateway):
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         future = executor.submit(sync_stream, filtered)
 
+        # Wait on the asyncio queue without an unbounded block: emit
+        # heartbeats while the local server is quiet and fail with
+        # StreamIdleTimeout instead of hanging forever on a stalled stream.
+        _get_task = asyncio.ensure_future(item_queue.get())
+        _idle_waited = 0.0
         while True:
-            item = await item_queue.get()
+            _done, _pending = await asyncio.wait({_get_task}, timeout=STREAM_HEARTBEAT_INTERVAL_SECONDS)
+            if not _done:
+                _idle_waited += STREAM_HEARTBEAT_INTERVAL_SECONDS
+                await _dispatch_event(on_event, "heartbeat", {"idle_seconds": _idle_waited})
+                if _idle_waited >= STREAM_IDLE_TIMEOUT_SECONDS:
+                    _get_task.cancel()
+                    executor.shutdown(wait=False)
+                    raise StreamIdleTimeout(
+                        f"Ollama stream idle timeout: no chunk for {STREAM_IDLE_TIMEOUT_SECONDS:.0f}s"
+                    )
+                continue
+            item = _get_task.result()
+            _get_task = asyncio.ensure_future(item_queue.get())
+            _idle_waited = 0.0
             if item is None:
+                _get_task.cancel()
                 break
             if item["kind"] == "token":
                 await _dispatch_stream_text(on_token, item["text"])
@@ -461,14 +494,19 @@ class OllamaGateway(ProviderGateway):
                 raise ValueError("Model does not support image/media input. Please remove media from your request.") from result_holder["error"]
             if result_holder["error"]:
                 executor.shutdown(wait=False)
-                raise result_holder["error"]
+                _err = result_holder["error"]
+                if isinstance(_err, ProviderEndpointError):
+                    raise _err
+                raise _to_endpoint_error(_err, self.provider, self.model_name) from _err
 
         executor.shutdown(wait=False)
 
         msg = result_holder["message"]
+        _tool_calls = msg.get("tool_calls", [])
         return NormalizedMessage(
             role=msg.get("role", "assistant"),
             content=msg.get("content", ""),
-            tool_calls=msg.get("tool_calls", []),
+            tool_calls=_tool_calls,
             usage=result_holder.get("usage"),
+            finish_reason=result_holder.get("finish_reason") or ("tool_calls" if _tool_calls else "stop"),
         )

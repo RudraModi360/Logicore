@@ -239,8 +239,18 @@ async def tool_output_validation_hook(ctx: HookContext) -> HookResult:
     
     # Check 3: File operations should have validated output
     if tool_name == "create_file" and success:
-        # Check if content was actually written
-        file_path = (ctx.tool_args or {}).get("file_path", "")
+        # Check if content was actually written. tool_args may arrive as a
+        # JSON string (raw model arguments) rather than a parsed dict.
+        _args = ctx.tool_args
+        if isinstance(_args, str):
+            try:
+                import json as _json
+
+                _parsed = _json.loads(_args) if _args.strip() else {}
+                _args = _parsed if isinstance(_parsed, dict) else {}
+            except (ValueError, TypeError):
+                _args = {}
+        file_path = (_args or {}).get("file_path", "") if isinstance(_args, dict) else ""
         if file_path and "File created" not in content:
             validation_warnings.append(
                 f"Tool '{tool_name}' claimed success but the result doesn't confirm file creation. "
@@ -248,7 +258,7 @@ async def tool_output_validation_hook(ctx: HookContext) -> HookResult:
             )
     
     # Check 4: Code execution should have meaningful output
-    if tool_name in ("code_execute", "execute_command") and success:
+    if tool_name == "bash" and success:
         if content.strip() in ("", "(No output)", "STDOUT:\n(none)"):
             validation_warnings.append(
                 f"Tool '{tool_name}' returned success but produced no output. "

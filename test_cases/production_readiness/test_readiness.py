@@ -81,7 +81,10 @@ class TestToolRegistry:
         names = reg.tool_names
         assert len(names) > 0, "Default registry should register tools"
         assert "read_file" in names
-        assert "execute_command" in names
+        assert "bash" in names
+        # Removed from the toolset: bash is the only execution tool.
+        assert "execute_command" not in names
+        assert "code_execute" not in names
 
     @pytest.mark.parametrize("preset", ["lightweight", "smart", "copilot", "minimal"])
     def test_preset_registry_loads(self, preset):
@@ -560,7 +563,10 @@ class TestMCPClientManager:
 
         config_path = str(tmp_path / "nonexistent.json")
         mgr = MCPClientManager(config_path=config_path)
-        config = asyncio.get_event_loop().run_until_complete(mgr.load_config())
+        # asyncio.run (not get_event_loop().run_until_complete): the latter
+        # raises RuntimeError once any earlier test has run asyncio.run()
+        # and closed the main-thread loop — a test-isolation failure.
+        config = asyncio.run(mgr.load_config())
         assert config == {}
 
 

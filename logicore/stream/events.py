@@ -73,6 +73,9 @@ class StreamEventType(str, Enum):
     USAGE = "usage"
     WALKTHROUGH = "walkthrough"
     DONE = "done"
+    # Emitted while a provider stream is idle (model thinking, no chunks yet)
+    # so consumers can distinguish "quiet" from "dead".
+    HEARTBEAT = "heartbeat"
     # Raw, provider-native events forwarded verbatim for advanced UIs.
     RAW = "raw"
 

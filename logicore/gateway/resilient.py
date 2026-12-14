@@ -28,12 +28,29 @@ def get_gateway_for_provider(provider) -> ProviderGateway:
         "openai": OpenAIGateway,
         "groq": OpenAIGateway,
         "custom": OpenAIGateway,
+        "openai-compatible": OpenAIGateway,
+        "openai_compatible": OpenAIGateway,
+        "nvidia": OpenAIGateway,
+        "nim": OpenAIGateway,
+        "llama-cpp": OpenAIGateway,
+        "vllm": OpenAIGateway,
+        "lm-studio": OpenAIGateway,
         "gemini": GeminiGateway,
         "azure": AzureGateway,
         "ollama": OllamaGateway,
     }
 
-    gateway_class = GATEWAY_MAP.get(provider_name, OpenAIGateway)
+    gateway_class = GATEWAY_MAP.get(provider_name)
+    if gateway_class is None:
+        # Unknown names fall back to the OpenAI-compatible gateway, but say
+        # so loudly instead of silently guessing a wire format.
+        logger.warning(
+            "[gateway] unknown provider_name=%r; falling back to OpenAI-compatible "
+            "gateway. Register an explicit mapping if this provider is not "
+            "OpenAI-compatible.",
+            provider_name,
+        )
+        gateway_class = OpenAIGateway
     return gateway_class(provider)
 
 

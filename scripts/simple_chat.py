@@ -65,13 +65,16 @@ def make_stream_handler():
 
 async def main():
     agent = Agent(
-        provider="ollama",
-        model="bonsai-2:9b",
+        provider="custom",
+        model="thinkingmachines/inkling-2-mini",
+        api_key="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",
+        endpoint="https://integrate.api.nvidia.com/v1/chat/completions",
         debug=False,
-        telemetry=False,
+        telemetry=True,
         max_iterations=60,
+        save_transcripts=True,
         # tools=[]
-        model_config={"context_length": 32768, "model_tier": "large"},
+        model_config={"context_length": 65536, "model_tier": "large"},
     )
     
     print(f"Using model: {BLUE}{agent.model_name}{RESET}\n")
