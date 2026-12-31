@@ -1,124 +1,75 @@
-"""
-OpenAI Provider - Direct OpenAI API wrapper.
-
-Uses the official OpenAI SDK for standard OpenAI API endpoints.
-Supports tool calling and streaming.
-"""
-
-import os
-import inspect
-import asyncio
-from typing import List, Dict, Any, Optional, Callable
-from .base import LLMProvider
+from typing import Optional, Dict, Any
+from .base import LLMProvider, ProviderCapability
+from logicore.config.settings import get_api_key
+from logicore.providers.utils import (
+    extract_openai_capabilities,
+    is_official_openai_endpoint,
+    normalize_openai_base_url,
+)
 
 
 class OpenAIProvider(LLMProvider):
+    """Thin OpenAI SDK wrapper — config + client only.
+
+    All message formatting, SDK calls, and response normalization
+    are handled by OpenAIGateway in gateway.py.
+
+    Supports custom endpoints for OpenAI-compatible servers (vLLM, LM Studio, etc.):
+        provider = OpenAIProvider(model_name="<served-model-id>", api_key="xxx",
+                                  endpoint="http://localhost:8000/v1")
+
+    Endpoint capabilities (see providers.utils): for the official OpenAI
+    endpoint the gateway may send ``stream_options``/``tool_choice``; for
+    any other endpoint they are **off** unless declared via
+    ``supports_stream_options=True`` / ``supports_tool_choice=True``
+    constructor kwargs or the same keys in ``model_config``. ``base_url``
+    is accepted as an alias for ``endpoint``.
+    """
     provider_name = "openai"
-    
-    def __init__(self, model_name: str, api_key: Optional[str] = None, **kwargs):
+    _capabilities = {
+        ProviderCapability.CHAT,
+        ProviderCapability.STREAMING,
+        ProviderCapability.TOOLS,
+        ProviderCapability.VISION,
+        ProviderCapability.JSON_MODE,
+    }
+
+    def __init__(self, model_name: str, api_key: Optional[str] = None, endpoint: Optional[str] = None,
+                 model_config: Optional[Dict[str, Any]] = None, **kwargs):
         try:
             from openai import OpenAI
         except ImportError:
             raise ImportError("openai package not installed. Run: pip install openai")
-        
+
+        if not model_name:
+            raise ValueError(
+                "OpenAIProvider requires a model id (model_name). For a custom "
+                "endpoint this must be the exact id the server serves — there is "
+                "no default substitution."
+            )
+
+        endpoint = endpoint or kwargs.pop("base_url", None)
+        caps, kwargs = extract_openai_capabilities(kwargs, model_config)
+
         self.model_name = model_name
-        self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
+        self.api_key = api_key or get_api_key("openai")
         if not self.api_key:
             raise ValueError("OpenAI API key is required. Set api_key or OPENAI_API_KEY env var.")
-        
-        self.client = OpenAI(api_key=self.api_key, **kwargs)
 
-    async def chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> Any:
-        """Standard non-streaming chat via OpenAI API."""
-        kwargs = {
-            "model": self.model_name,
-            "messages": messages,
-        }
-        if tools:
-            kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
+        self.endpoint = normalize_openai_base_url(endpoint)
+        self._is_official_openai = is_official_openai_endpoint(self.endpoint)
+        # Capability declarations consumed by OpenAIGateway at call time.
+        self.supports_stream_options = caps.get("supports_stream_options", self._is_official_openai)
+        self.supports_tool_choice = caps.get("supports_tool_choice", self._is_official_openai)
+        self.supports_responses_api = caps.get("supports_responses_api", self._is_official_openai)
+        self.max_tokens_param = caps.get("max_tokens_param", "max_tokens")
 
-        try:
-            response = self.client.chat.completions.create(**kwargs)
-            return response.choices[0].message
-        except Exception as e:
-            error_msg = str(e)
-            if "output text or tool calls" in error_msg.lower():
-                raise ValueError(
-                    f"OpenAI model returned empty response. Original error: {error_msg}"
-                )
-            raise
-
-    async def chat_stream(
-        self,
-        messages: List[Dict[str, Any]],
-        tools: Optional[List[Dict[str, Any]]] = None,
-        on_token: Optional[Callable[[str], None]] = None,
-    ) -> Any:
-        """Streaming chat via OpenAI API."""
-        kwargs = {
-            "model": self.model_name,
-            "messages": messages,
-            "stream": True,
-        }
-        if tools:
-            kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
-
-        stream = self.client.chat.completions.create(**kwargs)
-
-        accumulated_content = ""
-        tool_call_chunks: Dict[int, Dict[str, str]] = {}
-
-        for chunk in stream:
-            if not chunk or not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-
-            if delta.content:
-                accumulated_content += delta.content
-                if on_token:
-                    if inspect.iscoroutinefunction(on_token):
-                        await on_token(delta.content)
-                    else:
-                        on_token(delta.content)
-
-            if delta.tool_calls:
-                for tc in delta.tool_calls:
-                    idx = tc.index
-                    if idx not in tool_call_chunks:
-                        tool_call_chunks[idx] = {"id": "", "name": "", "args": ""}
-                    if tc.id:
-                        tool_call_chunks[idx]["id"] += tc.id
-                    if tc.function:
-                        if tc.function.name:
-                            tool_call_chunks[idx]["name"] += tc.function.name
-                        if tc.function.arguments:
-                            tool_call_chunks[idx]["args"] += tc.function.arguments
-
-        # Build final message object matching OpenAI SDK format
-        from openai.types.chat import ChatCompletionMessage
-        from openai.types.chat.chat_completion_message_tool_call import (
-            ChatCompletionMessageToolCall,
-            Function,
-        )
-
-        final_tool_calls = None
-        if tool_call_chunks:
-            final_tool_calls = [
-                ChatCompletionMessageToolCall(
-                    id=tc["id"],
-                    type="function",
-                    function=Function(name=tc["name"], arguments=tc["args"]),
-                )
-                for tc in [tool_call_chunks[i] for i in sorted(tool_call_chunks.keys())]
-            ]
-
-        return ChatCompletionMessage(
-            role="assistant",
-            content=accumulated_content or None,
-            tool_calls=final_tool_calls,
-        )
+        client_kwargs = {"api_key": self.api_key, "timeout": 120.0}
+        if self.endpoint:
+            client_kwargs["base_url"] = self.endpoint
+        self.client = OpenAI(**{**client_kwargs, **kwargs})
+        self._responses_client = self.client
+        self.setup_model_profile(model_config)
 
     def get_model_name(self) -> str:
         return self.model_name

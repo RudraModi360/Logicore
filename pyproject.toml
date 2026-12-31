@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "logicore"
 version = "1.0.3"
-description = "A modular, multi-provider AI agent framework for building intelligent tool-using agents with Gemini, Groq, Ollama, Azure OpenAI, and Anthropic."
+description = "A modular, multi-provider AI agent framework for building intelligent tool-using agents with Gemini, Groq, Ollama, OpenAI, Azure OpenAI / Foundry (incl. Anthropic Foundry), and custom OpenAI-compatible endpoints."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -49,11 +49,12 @@ dependencies = [
     "pydantic>=2.0",
     "requests>=2.28",
     "python-dotenv>=1.0",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
 gemini = ["google-genai>=1.0"]
-groq = ["groq>=0.4"]
+groq = ["groq>=0.4", "openai>=1.0"]
 ollama = ["ollama>=0.1"]
 azure = ["openai>=1.0", "httpx>=0.24"]
 anthropic = ["anthropic>=0.20"]
@@ -63,9 +64,8 @@ tools = [
     "python-docx>=0.8",
     "python-pptx>=1.0",
     "openpyxl>=3.0",
-    "playwright>=1.49"
+    "Pillow>=9.0",
 ]
-reloader = ["watchdog>=3.0"]
 all = [
     "google-genai>=1.0",
     "groq>=0.4",
@@ -78,29 +78,62 @@ all = [
     "python-docx>=0.8",
     "python-pptx>=1.0",
     "openpyxl>=3.0",
-    "playwright>=1.49",
-    "watchdog>=3.0",
+    "Pillow>=9.0",
 ]
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
     "build>=1.0",
     "twine>=4.0",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "bandit>=1.7",
+    "pip-audit>=2.7",
 ]
 
 [project.urls]
-Homepage = "https://github.com/RudraModi360/Agentry"
-Documentation = "https://rudramodi360.github.io/Agentry/"
-Repository = "https://github.com/RudraModi360/Agentry"
-"Bug Tracker" = "https://github.com/RudraModi360/Agentry/issues"
-Changelog = "https://github.com/RudraModi360/Agentry/blob/main/deploy/CHANGELOG.md"
+Homepage = "https://github.com/RudraModi360/Logicore"
+Documentation = "https://rudramodi360.github.io/Logicore/"
+Repository = "https://github.com/RudraModi360/Logicore"
+"Bug Tracker" = "https://github.com/RudraModi360/Logicore/issues"
 
 [tool.setuptools.packages.find]
 include = ["logicore*"]
 exclude = ["tests*", "deploy*", "docs*"]
 
 [tool.setuptools.package-data]
-logicore = ["py.typed"]
+logicore = [
+    "py.typed",
+    "skills/defaults/*.md",
+    "skills/defaults/**/*.md",
+]
 
 [tool.logicore]
 built-by = "Rudra Modi"
+
+[tool.pytest.ini_options]
+testpaths = ["test_cases"]
+asyncio_mode = "auto"
+markers = [
+    "unit: Unit tests (fast, no I/O)",
+    "integration: Integration tests (may need APIs)",
+    "validation: Production validation tests",
+    "slow: Tests that take a long time",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "S"]
+ignore = ["E501", "S101", "S110", "S112"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = false
+check_untyped_defs = false

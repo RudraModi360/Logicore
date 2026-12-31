@@ -1,23 +1,121 @@
+import logging
+logger = logging.getLogger(__name__)
 import requests
 import os
 import re
-from typing import Any, Literal, List, Dict, Optional
+import html as html_mod
+import ipaddress
+from urllib.parse import urlparse
+from typing import List, Dict, Optional, Any
 from pydantic import BaseModel, Field
 from .base import BaseTool, ToolResult
 from logicore.config.settings import get_api_key
+
+# --- SSRF Protection ---
+
+# Internal/private IP ranges that should never be fetched
+_BLOCKED_IP_NETWORKS = [
+    ipaddress.ip_network('127.0.0.0/8'),      # Loopback
+    ipaddress.ip_network('10.0.0.0/8'),       # Private Class A
+    ipaddress.ip_network('172.16.0.0/12'),     # Private Class B
+    ipaddress.ip_network('192.168.0.0/16'),    # Private Class C
+    ipaddress.ip_network('100.64.0.0/10'),    # Carrier-grade NAT (RFC 6598)
+    ipaddress.ip_network('169.254.0.0/16'),    # Link-local (AWS metadata)
+    ipaddress.ip_network('::1/128'),            # IPv6 loopback
+    ipaddress.ip_network('fc00::/7'),           # IPv6 private
+    ipaddress.ip_network('fe80::/10'),          # IPv6 link-local
+]
+
+# Blocked URL patterns (cloud metadata endpoints, internal services)
+_BLOCKED_URL_PATTERNS = [
+    '169.254.169.254',    # AWS/GCP/Azure metadata
+    'metadata.google',    # GCP metadata
+    'metadata.azure',     # Azure metadata
+    'localhost',          # Local services
+    '0.0.0.0',           # Wildcard bind
+]
+
+# Allowed URL schemes
+_ALLOWED_SCHEMES = {'http', 'https'}
+
+
+_MAX_FETCH_BYTES = 5 * 1024 * 1024
+
+
+def _is_disallowed_ip(ip_obj) -> bool:
+    """True when an IP (including IPv4-mapped IPv6) is non-public/internal."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+    for network in _BLOCKED_IP_NETWORKS:
+        if ip_obj in network:
+            return True
+    return False
+
+
+def _validate_url_safety(url: str) -> tuple[bool, str]:
+    """Validate URL is safe to fetch (SSRF-hardened, fail-closed). Returns (is_valid, error)."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False, "Invalid URL format"
+
+    if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
+        return False, f"URL scheme '{parsed.scheme}' not allowed. Only http/https permitted."
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return False, "URL missing hostname"
+
+    for pattern in _BLOCKED_URL_PATTERNS:
+        if hostname == pattern or hostname.endswith("." + pattern) or pattern in hostname:
+            return False, f"URL contains blocked hostname pattern: {pattern}"
+
+    # Check literal IPs directly (incl. IPv4-mapped IPv6 like ::ffff:127.0.0.1)
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+        if _is_disallowed_ip(literal_ip):
+            return False, f"URL targets disallowed IP: {literal_ip}"
+        return True, ""
+    except ValueError:
+        logger.debug("Ignored exception in logicore/tools/web.py:%d", 87, exc_info=True)
+
+    # Resolve DNS and fail closed on lookup/parse failure
+    try:
+        import socket
+        addrinfos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC)
+        if not addrinfos:
+            return False, f"DNS resolution returned no addresses for {hostname}"
+        for _family, _, _, _, sockaddr in addrinfos:
+            ip_obj = ipaddress.ip_address(sockaddr[0])
+            if _is_disallowed_ip(ip_obj):
+                return False, f"URL resolves to internal/disallowed IP: {ip_obj}"
+    except (socket.gaierror, ValueError, OSError) as exc:
+        return False, f"DNS resolution failed for {hostname}: {exc}"
+
+    return True, ""
 
 # --- Schemas ---
 
 class WebSearchParams(BaseModel):
     user_input: str = Field(..., description='Content to search for.')
-    search_type: Literal['quick', 'detailed', 'deep'] = Field(
-        'quick', 
-        description='Search depth: "quick" returns snippets only (fast, low context), '
-                    '"detailed" fetches top 2 page summaries, "deep" for comprehensive research.'
+    num_results: int = Field(
+        5,
+        description='Number of search results to return (1-10). Default is 5.'
     )
 
 class UrlFetchParams(BaseModel):
-    url: str = Field(..., description='URL to fetch content from.')
+    url: str = Field(..., max_length=2048, description='URL to fetch content from.')
+    offset_chars: int = Field(0, description='Starting character offset for paginating long pages.', ge=0)
+    limit_chars: Optional[int] = Field(None, description='Maximum characters to return per page.', ge=200, le=50000)
 
 class ImageSearchParams(BaseModel):
     query: str = Field(..., description='Search query for images.')
@@ -56,16 +154,33 @@ def extract_text_from_html(html: str, max_chars: int = 3000) -> str:
 
 
 def fetch_page_content(url: str, max_chars: int = 3000) -> Optional[str]:
-    """Fetch and extract text content from a URL."""
+    """Fetch and extract text content from a URL with SSRF & size protection."""
+    is_valid, _err = _validate_url_safety(url)
+    if not is_valid:
+        return None
+
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         }
-        response = requests.get(url, timeout=10, headers=headers)
-        response.raise_for_status()
-        
-        return extract_text_from_html(response.text, max_chars)
-    except:
+        with requests.get(
+            url, timeout=10, headers=headers, allow_redirects=False, stream=True
+        ) as response:
+            response.raise_for_status()
+            chunks = []
+            received = 0
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                received += len(chunk)
+                if received > _MAX_FETCH_BYTES:
+                    chunks.append(chunk[: max(0, _MAX_FETCH_BYTES - (received - len(chunk)))])
+                    break
+                chunks.append(chunk)
+            encoding = response.encoding or "utf-8"
+            html_text = b"".join(chunks).decode(encoding, errors="replace")
+        return extract_text_from_html(html_text, max_chars)
+    except Exception:
         return None
 
 
@@ -74,104 +189,95 @@ def fetch_page_content(url: str, max_chars: int = 3000) -> Optional[str]:
 class WebSearchTool(BaseTool):
     name = "web_search"
     description = (
-        "Search the internet using Google. "
-        "Use 'quick' for fast snippet-based answers (recommended), "
-        "'detailed' to fetch top page content, "
-        "'deep' for comprehensive LLM-analyzed research."
+        "Search the internet using Exa and return the raw search results as-is. "
+        "Returns the same result set that a direct Exa web search would produce "
+        "(title, URL, full text/highlights, author, and publish date for each result)."
     )
     args_schema = WebSearchParams
 
-    def _google_search(self, query: str, num_results: int = 5) -> List[Dict[str, str]]:
-        """Perform a Google Custom Search."""
-        api_key = os.environ.get("GOOGLE_API_KEY")
-        cx = os.environ.get("GOOGLE_CX")
+    def is_read_only(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    EXA_SEARCH_URL = "https://api.exa.ai/search"
+
+    def _exa_search(self, query: str, num_results: int = 5) -> List[Dict[str, Any]]:
+        """Perform an Exa Search and return the raw results as-is."""
+        api_key = get_api_key("exa")
         
-        if not api_key or not cx:
-            raise ValueError("GOOGLE_API_KEY and GOOGLE_CX environment variables must be set")
+        if not api_key:
+            raise ValueError("EXA_API_KEY environment variable must be set")
         
-        url = "https://www.googleapis.com/customsearch/v1"
-        params = {
-            "key": api_key,
-            "cx": cx,
-            "q": query,
-            "num": min(num_results, 10)
+        payload = {
+            "query": query,
+            "type": "auto",
+            "numResults": min(max(1, num_results), 10),
+            "contents": {"text": True, "highlights": True}
         }
-
-        response = requests.get(url, params=params, timeout=15)
+        
+        headers = {
+            "x-api-key": api_key,
+            "Content-Type": "application/json"
+        }
+        
+        response = requests.post(
+            self.EXA_SEARCH_URL,
+            json=payload,
+            headers=headers,
+            timeout=15
+        )
         data = response.json()
-
+        
         if "error" in data:
-            raise Exception(f"Google API Error: {data['error'].get('message', 'Unknown error')}")
-
-        if "items" not in data:
+            raise Exception(f"Exa API Error: {data['error'].get('message', 'Unknown error')}")
+        
+        if "results" not in data:
             return []
-
-        results = []
-        for item in data["items"]:
-            results.append({
-                "title": item.get("title", ""),
-                "link": item.get("link", ""),
-                "snippet": item.get("snippet", "")
-            })
         
-        return results
+        # Return raw Exa results unmodified so callers get the same data
+        # a direct Exa call would produce.
+        return data["results"]
 
-    def _is_video_link(self, url: str) -> bool:
-        """Check if a URL is a video link."""
-        video_domains = [
-            'youtube.com', 'youtu.be', 'vimeo.com', 
-            'dailymotion.com', 'twitch.tv', 'tiktok.com'
-        ]
-        return any(domain in url.lower() for domain in video_domains)
-
-    def _format_quick_results(self, results: List[Dict[str, str]]) -> str:
-        """Format results using just snippets (low context usage)."""
+    def _format_results(self, results: List[Dict[str, Any]]) -> str:
+        """Format the raw Exa results into readable output without losing data."""
         if not results:
             return "No results found."
         
-        lines = ["📊 **Web Search Results** (Quick Mode)\n"]
+        lines = ["📊 **Web Search Results**\n"]
         
-        for i, r in enumerate(results, 1):
-            icon = "🎬" if self._is_video_link(r['link']) else "🔗"
-            lines.append(f"{icon} **{i}. {r['title']}**")
-            lines.append(f"   {r['snippet']}")
-            lines.append(f"   *Source: {r['link']}*\n")
-        
-        return "\n".join(lines)
-
-    def _format_detailed_results(self, results: List[Dict[str, str]], query: str) -> str:
-        """Format results with extracted page content for top 2 results."""
-        if not results:
-            return "No results found."
-        
-        lines = ["📊 **Web Search Results** (Detailed Mode)\n"]
-        
-        # Show all snippets first
-        lines.append("### Summary of Results:\n")
-        for i, r in enumerate(results, 1):
-            lines.append(f"{i}. {r['title']} - {r['snippet'][:100]}...")
-        
-        # Fetch detailed content from top 2 non-video results
-        lines.append("\n### Detailed Content:\n")
-        fetched = 0
-        
-        for r in results:
-            if fetched >= 2:
-                break
-            if self._is_video_link(r['link']):
-                continue
+        for i, item in enumerate(results, 1):
+            title = item.get("title", "(untitled)")
+            url = item.get("url", "")
+            author = item.get("author", "")
+            published = item.get("publishedDate", "")
+            text = item.get("text", "")
+            highlights = item.get("highlights", [])
             
-            content = fetch_page_content(r['link'], max_chars=2000)
+            lines.append(f"{i}. **{title}**")
+            lines.append(f"   *Source: {url}*")
+            
+            meta = []
+            if author:
+                meta.append(f"Author: {author}")
+            if published:
+                meta.append(f"Published: {published}")
+            if meta:
+                lines.append("   " + " | ".join(meta))
+            
+            content = text or (" ".join(highlights) if highlights else "")
             if content:
-                fetched += 1
-                lines.append(f"**📄 {r['title']}**")
-                lines.append(f"*{r['link']}*\n")
-                lines.append(content[:1500])
-                lines.append("\n---\n")
+                snippet = content[:1500]
+                if len(content) > 1500:
+                    snippet += "..."
+                lines.append(f"   {snippet}")
+            
+            lines.append("")
         
         return "\n".join(lines)
 
-    def run(self, user_input: str = None, search_type: str = 'quick', query: str = None, **kwargs) -> ToolResult:
+    def run(self, user_input: str = None, query: str = None, num_results: int = 5, **kwargs) -> ToolResult:
         # Accept 'query' as alias for 'user_input' (models often use 'query')
         if query and not user_input:
             user_input = query
@@ -182,81 +288,83 @@ class WebSearchTool(BaseTool):
             return ToolResult(success=False, error="Search query is required")
         
         try:
-            # Determine result count based on search type
-            num_results = 5 if search_type == 'quick' else 8
-            results = self._google_search(user_input, num_results)
-
-            if search_type == 'quick':
-                # Fast: Just return formatted snippets
-                return ToolResult(success=True, content=self._format_quick_results(results))
-            
-            elif search_type == 'detailed':
-                # Medium: Snippets + top 2 page content
-                return ToolResult(success=True, content=self._format_detailed_results(results, user_input))
-            
-            elif search_type == 'deep':
-                # Deep: Use LLM to analyze and synthesize
-                groq_api_key = get_api_key("groq")
-                
-                # First get detailed content
-                detailed = self._format_detailed_results(results, user_input)
-                
-                if not groq_api_key:
-                    return ToolResult(success=True, content=f"[Deep Search - Analysis Unavailable]\n\n{detailed}")
-                
-                from groq import Groq
-                client = Groq(api_key=groq_api_key)
-                
-                response = client.chat.completions.create(
-                    model="llama-3.3-70b-versatile",
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": (
-                                "You are a research assistant. Analyze the provided search results "
-                                "and give a comprehensive, well-structured answer. Include key facts, "
-                                "cite sources, and highlight any important information the user should know."
-                            )
-                        },
-                        {
-                            "role": "user",
-                            "content": f"Query: {user_input}\n\nSearch Results:\n{detailed}"
-                        }
-                    ],
-                    max_tokens=1500
-                )
-                
-                analysis = response.choices[0].message.content
-                
-                # Add sources at the end
-                sources = "\n\n**Sources:**\n"
-                for i, r in enumerate(results[:5], 1):
-                    sources += f"{i}. [{r['title'][:50]}...]({r['link']})\n"
-                
-                return ToolResult(success=True, content=analysis + sources)
-
-            return ToolResult(success=True, content=self._format_quick_results(results))
-
+            results = self._exa_search(user_input, num_results)
+            return ToolResult(success=True, content=self._format_results(results))
         except Exception as e:
-            return ToolResult(success=False, error=f"Search failed: {e}")
+            return ToolResult(success=False, error="Search failed. Check API key and network connection.")
 
 
 class UrlFetchTool(BaseTool):
     name = "url_fetch"
-    description = "Fetch and extract text content from a URL. Returns clean text, not raw HTML."
+    description = "Fetch and extract text content from a URL with pagination and spill-to-disk for long pages."
     args_schema = UrlFetchParams
 
-    def run(self, url: str) -> ToolResult:
-        content = fetch_page_content(url, max_chars=5000)
-        if content:
-            return ToolResult(success=True, content=content)
-        else:
-            return ToolResult(success=False, error=f"Failed to fetch or parse URL: {url}")
+    def is_read_only(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    def run(self, url: str, offset_chars: int = 0, limit_chars: Optional[int] = None) -> ToolResult:
+        is_valid, err = _validate_url_safety(url)
+        if not is_valid:
+            return ToolResult(success=False, error=err)
+
+        content = fetch_page_content(url, max_chars=200_000)
+        if not content:
+            return ToolResult(success=False, error="Failed to fetch or parse URL.")
+
+        from .base import get_tool_context
+        tctx = get_tool_context()
+        ctx_cap = int(getattr(tctx, "cap", 0) or 0) if tctx is not None else 0
+        default_cap = max(1200, min(8000, ctx_cap)) if ctx_cap else 8000
+        page_cap = int(limit_chars) if limit_chars else default_cap
+        off = max(0, int(offset_chars or 0))
+        total = len(content)
+
+        spill_path = None
+        if total > page_cap and tctx is not None and getattr(tctx, "session_store", None) is not None:
+            try:
+                import hashlib
+                spill_dir = getattr(tctx.session_store, "spill_dir", None)
+                if spill_dir:
+                    os.makedirs(spill_dir, exist_ok=True)
+                    digest = hashlib.sha1(url.encode("utf-8", "replace")).hexdigest()[:12]
+                    candidate = os.path.join(spill_dir, f"url_{digest}.txt")
+                    with open(candidate, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                    spill_path = candidate
+            except Exception:
+                spill_path = None
+
+        if off >= total:
+            return ToolResult(
+                success=True,
+                content=f"[url_fetch {url} | offset_chars={off} is past end ({total} total chars)]",
+                meta={"url": url, "total_chars": total, "offset_chars": off, "spill": spill_path},
+            )
+
+        chunk = content[off:off + page_cap]
+        end_off = off + len(chunk)
+        meta: Dict[str, Any] = {
+            "url": url,
+            "total_chars": total,
+            "offset_chars": off,
+            "end_chars": end_off,
+        }
+        if spill_path:
+            meta["spill"] = spill_path
+        if off > 0 or end_off < total:
+            nxt = f" | next: offset_chars={end_off}" if end_off < total else ""
+            sp = f" | full={spill_path}" if spill_path else ""
+            header = f"[url_fetch {url} | chars {off}-{end_off} of {total}{nxt}{sp}]"
+            return ToolResult(success=True, content=f"{header}\n{chunk}", meta=meta)
+        return ToolResult(success=True, content=chunk, meta=meta)
 
 
 class ImageSearchTool(BaseTool):
     """
-    Search for images using Google Custom Search API.
+    Search for images using Exa Search API.
     Returns images that can be rendered inline in chat messages.
     Similar to Perplexity, ChatGPT, and Gemini Pro's image search capabilities.
     """
@@ -268,43 +376,54 @@ class ImageSearchTool(BaseTool):
     )
     args_schema = ImageSearchParams
 
-    def _google_image_search(self, query: str, num_results: int = 3) -> List[Dict[str, str]]:
-        """Perform a Google Custom Search for images."""
-        api_key = os.environ.get("GOOGLE_API_KEY")
-        cx = os.environ.get("GOOGLE_CX")
+    def is_read_only(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    EXA_SEARCH_URL = "https://api.exa.ai/search"
+
+    def _exa_image_search(self, query: str, num_results: int = 3) -> List[Dict[str, str]]:
+        """Perform an Exa Search for images."""
+        api_key = get_api_key("exa")
         
-        if not api_key or not cx:
-            raise ValueError("GOOGLE_API_KEY and GOOGLE_CX environment variables must be set for image search")
+        if not api_key:
+            raise ValueError("EXA_API_KEY environment variable must be set for image search")
         
-        url = "https://www.googleapis.com/customsearch/v1"
-        params = {
-            "key": api_key,
-            "cx": cx,
-            "q": query,
-            "searchType": "image",
-            "num": min(max(1, num_results), 10),
-            "safe": "active"
+        payload = {
+            "query": query,
+            "type": "auto",
+            "numResults": min(max(1, num_results), 10),
+            "contents": {"highlights": True}
         }
-
-        response = requests.get(url, params=params, timeout=15)
+        
+        headers = {
+            "x-api-key": api_key,
+            "Content-Type": "application/json"
+        }
+        
+        response = requests.post(
+            self.EXA_SEARCH_URL,
+            json=payload,
+            headers=headers,
+            timeout=15
+        )
         data = response.json()
-
+        
         if "error" in data:
-            raise Exception(f"Google API Error: {data['error'].get('message', 'Unknown error')}")
-
-        if "items" not in data:
+            raise Exception(f"Exa API Error: {data['error'].get('message', 'Unknown error')}")
+        
+        if "results" not in data:
             return []
-
+        
         results = []
-        for item in data["items"]:
+        for item in data["results"]:
             image_info = {
                 "title": item.get("title", ""),
-                "url": item.get("link", ""),
-                "thumbnail": item.get("image", {}).get("thumbnailLink", item.get("link", "")),
-                "width": item.get("image", {}).get("width", 0),
-                "height": item.get("image", {}).get("height", 0),
-                "context_url": item.get("image", {}).get("contextLink", ""),
-                "source": item.get("displayLink", "")
+                "url": item.get("url", ""),
+                "thumbnail": item.get("thumbnail", item.get("url", "")),
+                "source": item.get("author", "")
             }
             results.append(image_info)
         
@@ -315,7 +434,7 @@ class ImageSearchTool(BaseTool):
             return ToolResult(success=False, error="Search query is required")
         
         try:
-            results = self._google_image_search(query, num_images)
+            results = self._exa_image_search(query, num_images)
             
             if not results:
                 return ToolResult(
@@ -325,19 +444,33 @@ class ImageSearchTool(BaseTool):
             
             # Format results as special markdown with image tags
             # The UI will parse these and render inline images
-            lines = [f"📷 **Image Search Results for \"{query}\"**\n"]
+            lines = [f"📷 **Image Search Results for \"{html_mod.escape(query)}\"**\n"]
             lines.append('<div class="inline-images-gallery">')
             
             for i, img in enumerate(results, 1):
-                # Create a structured format that the UI can parse
-                lines.append(f'<figure class="inline-image-item" data-index="{i}" onclick="window.open(\'{img["url"]}\', \'_blank\')">')
-                lines.append(f'<img src="{img["thumbnail"]}" data-full-url="{img["url"]}" alt="{img["title"]}" loading="lazy" />')
-                lines.append(f'<figcaption>')
-                lines.append(f'<span class="image-title">{img["title"][:50]}{"..." if len(img["title"]) > 50 else ""}</span>')
+                raw_url = str(img.get("url") or "")
+                raw_thumb = str(img.get("thumbnail") or "")
+                # Allow strictly http/https URLs to block javascript:/data: schemes.
+                url_ok = raw_url.lower().startswith(("http://", "https://"))
+                thumb_ok = raw_thumb.lower().startswith(("http://", "https://"))
+                if not url_ok or not thumb_ok:
+                    continue
+                safe_url = html_mod.escape(raw_url, quote=True)
+                safe_thumb = html_mod.escape(raw_thumb, quote=True)
+                safe_title = html_mod.escape(img["title"][:50])
+                safe_title_full = html_mod.escape(img["title"], quote=True)
+                safe_source = html_mod.escape(img["source"])
+
+                lines.append(f'<figure class="inline-image-item" data-index="{i}">')
+                lines.append(f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer">')
+                lines.append(f'<img src="{safe_thumb}" data-full-url="{safe_url}" alt="{safe_title_full}" loading="lazy" />')
+                lines.append('</a>')
+                lines.append('<figcaption>')
+                lines.append(f'<span class="image-title">{safe_title}{"..." if len(img["title"]) > 50 else ""}</span>')
                 if img["source"]:
-                    lines.append(f'<span class="image-source">{img["source"]}</span>')
-                lines.append(f'</figcaption>')
-                lines.append(f'</figure>')
+                    lines.append(f'<span class="image-source">{safe_source}</span>')
+                lines.append('</figcaption>')
+                lines.append('</figure>')
             
             lines.append('</div>')
             
@@ -345,4 +478,3 @@ class ImageSearchTool(BaseTool):
 
         except Exception as e:
             return ToolResult(success=False, error=f"Image search failed: {e}")
-
