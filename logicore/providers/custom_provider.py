@@ -30,6 +30,12 @@ class CustomProvider(LLMProvider):
         CUSTOM_PROVIDER_CTX_WINDOW  – context window size (optional, for context management)
     """
     provider_name = "custom"
+    _capabilities = {
+        ProviderCapability.CHAT,
+        ProviderCapability.STREAMING,
+        ProviderCapability.TOOLS,
+        ProviderCapability.JSON_MODE,
+    }
 
     def __init__(
         self,
@@ -83,11 +89,12 @@ class CustomProvider(LLMProvider):
         self._is_ollama = "11434" in ep_lower or "ollama" in ep_lower
 
         # Context window for context management (optional, auto-detected if not set)
-        self.context_window = (
-            context_window
-            or int(_raw("CUSTOM_PROVIDER_CTX_WINDOW", "0"))
-            or None
-        )
+        _raw_ctx = _raw("CUSTOM_PROVIDER_CTX_WINDOW", "0")
+        try:
+            _parsed_ctx = int(_raw_ctx) if _raw_ctx and str(_raw_ctx).strip() else 0
+        except (ValueError, TypeError):
+            _parsed_ctx = 0
+        self.context_window = context_window or _parsed_ctx or None
 
         # Capability declarations: generic compatible servers reject
         # `stream_options` / `tool_choice` / Responses-API terms unless they

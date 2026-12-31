@@ -4,13 +4,17 @@ import shlex
 from typing import Optional
 from pydantic import BaseModel, Field
 from .base import BaseTool, ToolResult
+from .filesystem import validate_path
 
-# Block dangerous git operations that could cause data loss
+# Block dangerous git operations that could cause data loss (lowercase for matching)
 BLOCKED_GIT_PATTERNS = [
-    'rm -rf', 'rm -r', 'clean -fd', 'clean -fda',
-    'push --force', 'push -f', 'reset --hard',
-    'branch -D', 'tag -d',
+    'rm -rf', 'rm -r', 'clean -fd', 'clean -fda', 'clean -df',
+    'push --force', 'push -f', 'push --force-with-lease',
+    'reset --hard', 'branch -d', 'tag -d',
 ]
+_BLOCKED_GIT_FLAGS = {
+    '-c', '--exec-path', '--upload-pack', '--receive-pack', '--config-env',
+}
 
 class GitCommandParams(BaseModel):
     command: str = Field(..., description='Git command to execute (e.g., "status", "commit -m ...", "log"). Do not include "git" prefix.')
@@ -23,15 +27,32 @@ class GitCommandTool(BaseTool):
 
     def _validate_command(self, command: str) -> Optional[str]:
         """Validate git command is safe. Returns error message if blocked, None if ok."""
-        cmd_lower = command.lower().strip()
+        cmd_lower = " ".join(command.lower().split())
         for pattern in BLOCKED_GIT_PATTERNS:
             if pattern in cmd_lower:
+                # Preserve exact destructive `-D` vs safe `-d` distinction via token check below
+                if pattern == 'branch -d' and 'branch -D' not in command:
+                    continue
                 return f"Blocked: git command contains destructive pattern '{pattern}'. This requires manual execution."
+        try:
+            parts = shlex.split(command, posix=(os.name != "nt"))
+        except ValueError:
+            return None
+        for part in parts:
+            flag_name = part.split("=", 1)[0]
+            if flag_name in _BLOCKED_GIT_FLAGS:
+                return f"Blocked: git flag '{flag_name}' is disallowed for security."
         return None
 
     def run(self, command: str, working_directory: str = None) -> ToolResult:
         try:
-            cwd = os.path.abspath(working_directory) if working_directory else os.getcwd()
+            if working_directory:
+                ok, err = validate_path(working_directory)
+                if not ok:
+                    return ToolResult(success=False, error=err)
+                cwd = os.path.realpath(working_directory)
+            else:
+                cwd = os.getcwd()
             if not os.path.exists(cwd):
                  return ToolResult(success=False, error=f"Working directory does not exist: {cwd}")
 
@@ -39,9 +60,9 @@ class GitCommandTool(BaseTool):
             if block_reason:
                 return ToolResult(success=False, error=block_reason)
 
-            # Parse command safely with shell=False
+            # Parse command safely with shell=False (OS-appropriate escaping)
             try:
-                cmd_parts = shlex.split(command)
+                cmd_parts = shlex.split(command, posix=(os.name != "nt"))
             except ValueError:
                 return ToolResult(success=False, error=f"Invalid command syntax: {command}")
 
@@ -52,6 +73,8 @@ class GitCommandTool(BaseTool):
                 shell=False,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd=cwd,
                 timeout=300
             )

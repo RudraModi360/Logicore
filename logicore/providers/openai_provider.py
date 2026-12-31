@@ -1,5 +1,5 @@
 from typing import Optional, Dict, Any
-from .base import LLMProvider
+from .base import LLMProvider, ProviderCapability
 from logicore.config.settings import get_api_key
 from logicore.providers.utils import (
     extract_openai_capabilities,
@@ -26,6 +26,13 @@ class OpenAIProvider(LLMProvider):
     is accepted as an alias for ``endpoint``.
     """
     provider_name = "openai"
+    _capabilities = {
+        ProviderCapability.CHAT,
+        ProviderCapability.STREAMING,
+        ProviderCapability.TOOLS,
+        ProviderCapability.VISION,
+        ProviderCapability.JSON_MODE,
+    }
 
     def __init__(self, model_name: str, api_key: Optional[str] = None, endpoint: Optional[str] = None,
                  model_config: Optional[Dict[str, Any]] = None, **kwargs):
@@ -61,6 +68,7 @@ class OpenAIProvider(LLMProvider):
         if self.endpoint:
             client_kwargs["base_url"] = self.endpoint
         self.client = OpenAI(**{**client_kwargs, **kwargs})
+        self._responses_client = self.client
         self.setup_model_profile(model_config)
 
     def get_model_name(self) -> str:

@@ -5,7 +5,7 @@ from .base import BaseTool, ToolResult
 import json
 from .notes import NotesTool
 from .think import ThinkTool
-from .bash import SmartBashTool
+from .bash import BashTool
 
 
 class DateTimeParams(BaseModel):
@@ -33,6 +33,12 @@ class DateTimeTool(BaseTool):
         "Operations: 'now' (default) returns current date/time in multiple formats."
     )
     args_schema = DateTimeParams
+
+    def is_read_only(self, args=None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args=None) -> bool:
+        return True
     
     def run(self, operation: str = "now", format_string: str = None, 
             timezone: str = None, action: str = None, **kwargs) -> ToolResult:
@@ -79,7 +85,7 @@ def get_smart_agent_tools() -> List[BaseTool]:
     return [
         DateTimeTool(),
         NotesTool(),
-        SmartBashTool(),
+        BashTool(),
         ThinkTool()
     ]
 

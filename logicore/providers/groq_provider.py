@@ -1,5 +1,5 @@
 from typing import Optional, Dict, Any
-from .base import LLMProvider
+from .base import LLMProvider, ProviderCapability
 from logicore.config.settings import get_api_key
 from logicore.providers.utils import (
     extract_openai_capabilities,
@@ -21,6 +21,12 @@ class GroqProvider(LLMProvider):
         provider = GroqProvider(model_name="llama-3.3-70b", api_key="xxx", endpoint="http://localhost:8000")
     """
     provider_name = "groq"
+    _capabilities = {
+        ProviderCapability.CHAT,
+        ProviderCapability.STREAMING,
+        ProviderCapability.TOOLS,
+        ProviderCapability.JSON_MODE,
+    }
 
     def __init__(self, model_name: str, api_key: Optional[str] = None, endpoint: Optional[str] = None,
                  model_config: Optional[Dict[str, Any]] = None, **kwargs):
@@ -46,6 +52,8 @@ class GroqProvider(LLMProvider):
         self.supports_responses_api = caps.get("supports_responses_api", official)
         self.supports_stream_options = caps.get("supports_stream_options", official)
         self.supports_tool_choice = caps.get("supports_tool_choice", official)
+        if isinstance(caps.get("supports_vision"), bool):
+            self.supports_vision = caps["supports_vision"]
         self.max_tokens_param = caps.get("max_tokens_param", "max_tokens")
 
         if self.endpoint:

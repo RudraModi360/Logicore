@@ -48,10 +48,10 @@ TOOL_FAILURE_HINTS = {
         "- Command not found: Check if the command exists on this system\n"
         "- Permission denied: Try running with different permissions\n"
         "- Path not found: Verify the path exists before using it\n"
-        "- Syntax errors in inline code: Write multi-line Python to a file with create_file, then run it\n"
+        "- Syntax errors in inline code: Write multi-line Python to a file with write_file, then run it\n"
         "DO NOT retry the same command. Fix the issue first."
     ),
-    "create_file": (
+    "write_file": (
         "File creation failed. Common causes:\n"
         "- Path invalid: Check if the directory exists\n"
         "- Permission denied: Use a different location\n"

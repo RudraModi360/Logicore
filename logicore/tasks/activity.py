@@ -90,9 +90,9 @@ class ActivityTracker:
         activity = ToolActivity(
             tool_name=tool_name,
             description=description or f"Used {tool_name}",
-            is_search=tool_name in ("search_files", "fast_grep", "grep"),
+            is_search=tool_name in ("search_files", "search_text", "grep"),
             is_read=tool_name in ("read_file", "read_document"),
-            is_write=tool_name in ("create_file", "edit_file", "write_file"),
+            is_write=tool_name in ("write_file", "edit_file", "write_file"),
             is_bash=tool_name in ("bash",),
             success=success,
             metadata=metadata or {},

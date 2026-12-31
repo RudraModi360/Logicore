@@ -1,6 +1,8 @@
+import os
 from typing import Optional
 from pydantic import BaseModel, Field
 from .base import BaseTool, ToolResult
+from .filesystem import validate_path
 from ..document import get_handler
 
 class ReadDocumentParams(BaseModel):
@@ -12,9 +14,19 @@ class ReadDocumentTool(BaseTool):
     description = "Read and extract content from various document formats (PDF, DOCX, PPTX, XLSX, etc.)"
     args_schema = ReadDocumentParams
 
+    def is_read_only(self, args=None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args=None) -> bool:
+        return True
+
     def run(self, file_path: str, output_format: str = "markdown") -> ToolResult:
         try:
-            handler = get_handler(file_path)
+            ok, err = validate_path(file_path)
+            if not ok:
+                return ToolResult(success=False, error=err)
+            real_path = os.path.realpath(file_path)
+            handler = get_handler(real_path)
             
             if output_format == "metadata":
                 content = str(handler.get_metadata())

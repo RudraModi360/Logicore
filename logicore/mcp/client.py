@@ -45,7 +45,7 @@ class MCPClientManager:
             return {}
 
         try:
-            with open(self.config_path, "r") as f:
+            with open(self.config_path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception as e:
             print(f"{label('MCP Client', RED)} Error loading config: {e}")
@@ -109,9 +109,16 @@ class MCPClientManager:
                 args = server_config.get("args", [])
                 env = server_config.get("env", {})
 
-                # Merge current env with config env
-                full_env = os.environ.copy()
-                full_env.update(env)
+                # Pass minimal baseline env instead of leaking all API keys/secrets
+                _SAFE_ENV_KEYS = {
+                    "PATH", "HOME", "USER", "LOGNAME", "SHELL",
+                    "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
+                    "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC",
+                    "PYTHONPATH", "VIRTUAL_ENV", "NODE_PATH", "APPDATA", "LOCALAPPDATA",
+                }
+                full_env = {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV_KEYS}
+                if isinstance(env, dict):
+                    full_env.update(env)
 
                 # Resolve command path
                 cmd_path = shutil.which(command) or command
@@ -156,7 +163,10 @@ class MCPClientManager:
                     print(
                         f"{label('MCP Client', YELLOW)} Timeout connecting to {server_name}"
                     )
-                    # Don't kill the task, it might just be slow, but we can't wait forever
+                    stop_event.set()
+                    task.cancel()
+                    self.server_tasks.pop(server_name, None)
+                    self.server_stop_events.pop(server_name, None)
 
             except Exception as e:
                 print(
@@ -223,9 +233,18 @@ class MCPClientManager:
         for event in self.server_stop_events.values():
             event.set()
 
-        # Wait for all tasks to finish
+        # Wait for all tasks to finish (bounded so shutdown never hangs)
         if self.server_tasks:
-            await asyncio.gather(*self.server_tasks.values(), return_exceptions=True)
+            tasks = list(self.server_tasks.values())
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
         self.server_tasks.clear()
         self.server_stop_events.clear()

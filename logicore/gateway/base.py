@@ -26,7 +26,9 @@ class NormalizedMessage:
 
     def __init__(self, role: str, content: str = "", tool_calls: List[Dict[str, Any]] = None,
                  name: str = None, tool_call_id: str = None, extra: Dict[str, Any] = None,
-                 usage: Optional[Dict[str, Any]] = None, finish_reason: Optional[str] = None):
+                 usage: Optional[Dict[str, Any]] = None, finish_reason: Optional[str] = None,
+                 reasoning: Optional[str] = None, reasoning_tokens: Optional[int] = None,
+                 thought_signature: Optional[bytes] = None, server_capped: bool = False):
         self.role = role
         self.content = content
         self.tool_calls = tool_calls or []
@@ -35,6 +37,19 @@ class NormalizedMessage:
         self.extra = extra or {}
         self.usage = usage
         self.finish_reason = finish_reason
+        self.reasoning = reasoning
+        if reasoning_tokens is None and isinstance(usage, dict):
+            od = usage.get("output_tokens_details") or usage.get("completion_tokens_details") or {}
+            if isinstance(od, dict) and od.get("reasoning_tokens") is not None:
+                reasoning_tokens = int(od["reasoning_tokens"])
+        self.reasoning_tokens = reasoning_tokens
+        self.thought_signature = thought_signature
+        self.server_capped = bool(server_capped)
+
+    @property
+    def is_truncated(self) -> bool:
+        from .errors import is_truncated_reason
+        return bool(self.server_capped or is_truncated_reason(self.finish_reason))
 
     def to_dict(self) -> Dict[str, Any]:
         result = {"role": self.role, "content": self.content}
@@ -46,6 +61,14 @@ class NormalizedMessage:
             result["tool_call_id"] = self.tool_call_id
         if self.finish_reason:
             result["finish_reason"] = self.finish_reason
+        if self.reasoning:
+            result["reasoning"] = self.reasoning
+        if self.reasoning_tokens is not None:
+            result["reasoning_tokens"] = self.reasoning_tokens
+        if self.server_capped:
+            result["server_capped"] = True
+        if self.thought_signature is not None:
+            result["thought_signature"] = self.thought_signature
         if self.extra:
             result.update(self.extra)
         return result
@@ -68,6 +91,9 @@ class ProviderGateway(ABC):
         self, messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
         max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        reasoning_effort: Optional[str] = None,
+        stop: Optional[List[str]] = None,
     ) -> NormalizedMessage:
         pass
 
@@ -78,8 +104,106 @@ class ProviderGateway(ABC):
         on_token: Optional[Callable[[str], None]] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        reasoning_effort: Optional[str] = None,
+        stop: Optional[List[str]] = None,
     ) -> NormalizedMessage:
         pass
+
+    async def stream(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        reasoning_effort: Optional[str] = None,
+        stop: Optional[List[str]] = None,
+        *,
+        session_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+    ):
+        """Canonical async iterator of :class:`StreamEvent` across all providers.
+
+        Wraps :meth:`chat_stream` onto a bounded, thread-safe
+        :class:`StreamEmitter` so callers never have to write per-provider
+        ``on_token`` / ``on_event`` callback handlers.
+        """
+        from logicore.stream.emitter import StreamEmitter
+        from logicore.stream.events import StreamEvent, StreamEventType
+
+        emitter = StreamEmitter(session_id=session_id, run_id=run_id)
+
+        async def _on_event(ev: Dict[str, Any]) -> None:
+            emitter.emit(ev)
+
+        async def _produce() -> None:
+            try:
+                result = await self.chat_stream(
+                    messages,
+                    tools=tools,
+                    on_event=_on_event,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    reasoning_effort=reasoning_effort,
+                    stop=stop,
+                )
+                emitter.final = result
+                if result.usage is not None:
+                    usage_payload = (
+                        result.usage
+                        if isinstance(result.usage, dict)
+                        else {"raw": result.usage}
+                    )
+                    emitter.emit(StreamEvent.create(StreamEventType.USAGE, usage_payload))
+                emitter.emit(StreamEvent.create(
+                    StreamEventType.DONE,
+                    {
+                        "content": result.content or "",
+                        "tool_calls": result.tool_calls or [],
+                        "finish_reason": getattr(result, "finish_reason", None),
+                    },
+                ))
+            except asyncio.CancelledError:
+                emitter.emit(StreamEvent.create(
+                    StreamEventType.DONE,
+                    {"content": emitter.text, "cancelled": True},
+                ))
+                raise
+            except Exception as exc:
+                emitter.emit(StreamEvent.create(
+                    StreamEventType.ERROR,
+                    {"message": str(exc), "recoverable": False},
+                ))
+            finally:
+                emitter.close()
+
+        task = asyncio.create_task(_produce())
+        try:
+            async for ev in emitter:
+                yield ev
+        finally:
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
+def invalid_json_args(raw_args: str, exc: Exception) -> Dict[str, Any]:
+    """Structured diagnostic payload for unparseable tool-call arguments."""
+    raw = str(raw_args or "")
+    stripped = raw.strip()
+    pos = getattr(exc, "pos", None)
+    msg = getattr(exc, "msg", str(exc))
+    err_detail = f"{msg} (at char {pos} of {len(raw)})" if pos is not None else f"{msg} (len={len(raw)})"
+    return {
+        "__invalid_json__": raw[:300],
+        "__invalid_json_error__": err_detail,
+        "__invalid_json_len__": len(raw),
+        "__invalid_json_truncated__": bool(stripped and not stripped.endswith("}")),
+        "__invalid_json_collision__": "}{" in stripped,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -416,6 +540,21 @@ def _create_with_param_retry(create_fn, kwargs: Dict[str, Any], *, provider=None
             last_exc = exc
             _status, snippet = _endpoint_error_info(exc)
             text = f"{exc} {snippet}".lower()
+            # Only strip/rename request parameters on 400/422 validation errors
+            # (or explicit unsupported-parameter text when status is unavailable),
+            # never on 429/500/context-length errors that happen to mention words like "stop".
+            _is_param_error = (
+                _status in (400, 422)
+                or (
+                    _status is None
+                    and any(
+                        p in text
+                        for p in ("unsupported parameter", "unknown parameter", "unrecognized request argument", "unexpected keyword", "invalid parameter")
+                    )
+                )
+            )
+            if not _is_param_error:
+                raise _to_endpoint_error(exc, provider, model) from exc
             adjusted: Optional[str] = None
             if "stream_options" in attempt_kwargs and "stream_options" in text:
                 attempt_kwargs.pop("stream_options")
@@ -432,6 +571,15 @@ def _create_with_param_retry(create_fn, kwargs: Dict[str, Any], *, provider=None
             elif "max_output_tokens" in attempt_kwargs and "max_output_tokens" in text:
                 attempt_kwargs.pop("max_output_tokens")
                 adjusted = "max_output_tokens"
+            elif "reasoning_effort" in attempt_kwargs and "reasoning_effort" in text:
+                attempt_kwargs.pop("reasoning_effort")
+                adjusted = "reasoning_effort"
+            elif "temperature" in attempt_kwargs and "temperature" in text:
+                attempt_kwargs.pop("temperature")
+                adjusted = "temperature"
+            elif "stop" in attempt_kwargs and "stop" in text:
+                attempt_kwargs.pop("stop")
+                adjusted = "stop"
             if adjusted is None:
                 raise _to_endpoint_error(exc, provider, model) from exc
             logger.warning(
@@ -451,8 +599,8 @@ async def _dispatch_stream_text(on_token, text: str):
 async def _dispatch_stream_reasoning(on_token, on_event, text: str):
     """Dual-dispatch reasoning/thinking tokens.
 
-    Like tokens, reasoning is emitted through *both* channels so that legacy
-    ``on_token`` callbacks (``chat(streaming_funct=...)``) receive thinking text
+    Like tokens, reasoning is emitted through *both* channels so that
+    gateway-level ``on_token`` callbacks receive thinking text
     when no ``on_event`` sink is available.  When ``on_event`` is set the
     structured ``reasoning`` event is the primary path; ``on_token`` serves as
     a fallback for consumers that only implement the raw-callback interface.
@@ -466,7 +614,15 @@ async def _dispatch_stream_reasoning(on_token, on_event, text: str):
 
 # Keys that belong to non-OpenAI providers (Anthropic, Gemini, ...).
 # OpenAI-compatible APIs (OpenAI, Groq, etc.) reject them with a 400.
-_OPENAI_UNSUPPORTED_MESSAGE_KEYS = ("tool_call_ids", "gemini_content")
+_OPENAI_UNSUPPORTED_MESSAGE_KEYS = (
+    "tool_call_ids",
+    "gemini_content",
+    "thought_signature",
+    "reasoning",
+    "reasoning_tokens",
+    "server_capped",
+    "_meta",
+)
 
 
 def _strip_provider_specific_fields(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -474,8 +630,8 @@ def _strip_provider_specific_fields(messages: List[Dict[str, Any]]) -> List[Dict
     Remove message keys that are unsupported by OpenAI-compatible APIs.
 
     The orchestrator emits provider-agnostic messages that may carry fields
-    specific to Anthropic (``tool_call_ids``) or Gemini (``gemini_content``).
-    Forwarding those to OpenAI/Groq yields a 400 such as
+    specific to Anthropic (``tool_call_ids``) or Gemini (``gemini_content``,
+    ``thought_signature``). Forwarding those to OpenAI/Groq yields a 400 such as
     ``property 'tool_call_ids' is unsupported``. This returns a new list with
     those keys removed so OpenAI-style providers stay happy, while other
     providers keep using the keys untouched.
@@ -484,8 +640,101 @@ def _strip_provider_specific_fields(messages: List[Dict[str, Any]]) -> List[Dict
     for msg in messages:
         if isinstance(msg, dict) and any(k in msg for k in _OPENAI_UNSUPPORTED_MESSAGE_KEYS):
             msg = {k: v for k, v in msg.items() if k not in _OPENAI_UNSUPPORTED_MESSAGE_KEYS}
+        if isinstance(msg, dict) and msg.get("tool_calls"):
+            tcs = []
+            mutated = False
+            for tc in msg["tool_calls"]:
+                if isinstance(tc, dict) and "thought_signature" in tc:
+                    tc = {k: v for k, v in tc.items() if k != "thought_signature"}
+                    mutated = True
+                tcs.append(tc)
+            if mutated:
+                msg = dict(msg)
+                msg["tool_calls"] = tcs
         cleaned.append(msg)
     return cleaned
+
+
+def _flush_deferred_tool_images(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Move image parts out of ``role='tool'`` messages into a following user message.
+
+    Strict OpenAI-compatible APIs (OpenAI, Azure OpenAI, NVIDIA NIM, vLLM)
+    reject ``image_url`` blocks inside ``role='tool'`` messages. Tool results
+    stay text-only (preserving ``tool_call_id`` pairing), and their images are
+    attached in call order to the next user message (or a synthetic user message
+    inserted right after the tool-result group).
+    """
+    out: List[Dict[str, Any]] = []
+    deferred: List[tuple] = []  # (call_id, img_name, part)
+
+    def _build_deferred_parts() -> List[Dict[str, Any]]:
+        total = len(deferred)
+        header = "[Image(s) returned by the tool call(s) above, in call order]"
+        parts: List[Dict[str, Any]] = [{"type": "text", "text": header}]
+        for idx, (cid, name, part) in enumerate(deferred, 1):
+            label = f"[Image {idx}/{total}"
+            if cid:
+                label += f" — call_id={cid}"
+            if name:
+                label += f" — {name}"
+            label += "]"
+            parts.append({"type": "text", "text": label})
+            parts.append(part)
+        deferred.clear()
+        return parts
+
+    def _flush(target_user_msg: Optional[Dict[str, Any]] = None) -> None:
+        if not deferred:
+            return
+        parts = _build_deferred_parts()
+        if target_user_msg is not None:
+            existing = target_user_msg.get("content")
+            if isinstance(existing, list):
+                target_user_msg["content"] = parts + existing
+            elif isinstance(existing, str) and existing.strip():
+                target_user_msg["content"] = parts + [{"type": "text", "text": existing}]
+            else:
+                target_user_msg["content"] = parts
+        else:
+            out.append({"role": "user", "content": parts})
+
+    for original in messages:
+        if not isinstance(original, dict):
+            _flush(None)
+            out.append(original)
+            continue
+        msg = dict(original)
+        role = str(msg.get("role") or "").lower()
+
+        if role != "tool" and deferred:
+            if role == "user":
+                _flush(msg)
+            else:
+                _flush(None)
+
+        if role == "tool" and isinstance(msg.get("content"), list):
+            text_parts: List[str] = []
+            cid = str(msg.get("tool_call_id") or "")
+            for part in msg["content"]:
+                if isinstance(part, dict) and (
+                    part.get("type") in ("image_url", "image") or "image_url" in part
+                ):
+                    clean_part = {
+                        k: v for k, v in part.items() if not str(k).startswith("_")
+                    }
+                    img_name = str(part.get("_image_name") or "").strip()
+                    deferred.append((cid, img_name, clean_part))
+                elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                    text_parts.append(part["text"])
+                elif isinstance(part, str):
+                    text_parts.append(part)
+            msg["content"] = "\n".join(text_parts).strip() or "(image attached below)"
+
+        out.append(msg)
+
+    if deferred:
+        _flush(None)
+    return out
 
 
 def _serialize_tool_call_arguments(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

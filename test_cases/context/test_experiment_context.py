@@ -371,35 +371,6 @@ def test_transcripts_home_is_inside_workspace(monkeypatch, tmp_path):
     assert os.path.exists(os.path.join(expected_root, "debug", "prepare_0001.json"))
 
 
-def test_walkthrough_prompt_is_ephemeral_not_persisted(monkeypatch):
-    monkeypatch.delenv("LOGICORE_SAVE_TRANSCRIPTS", raising=False)
-    adapter = ExperimentContextAdapter(agent=_fake_agent(), legacy_engine=None, mode="experiment")
-    msgs = [
-        {"role": "system", "content": "SYS"},
-        {"role": "user", "content": "real task"},
-        {"role": "assistant", "content": "done"},
-        {"role": "user", "content": (
-            "Task execution is complete! Please review your execution details "
-            "below and generate a 'Walkthrough Summary'.\n\nExecution Records:\n[tool] bash"
-        )},
-    ]
-    try:
-        async def go():
-            _c, view1 = await adapter.prepare_messages(msgs, session_id="tx-walk")
-            _c, view2 = await adapter.prepare_messages(msgs, session_id="tx-walk")
-            return view1, view2
-
-        view1, view2 = _run(go())
-        # Present for the walkthrough call itself…
-        assert any("Walkthrough Summary" in str(m.get("content")) for m in view1)
-        # …but not persisted into manager history or later views.
-        sctx = adapter._sessions["tx-walk"]
-        assert not any("Walkthrough Summary" in str(m.get("content")) for m in sctx.manager.history)
-        assert not any("Walkthrough Summary" in str(m.get("content")) for m in view2)
-    finally:
-        _cleanup_session(adapter, "tx-walk")
-
-
 def test_freshness_marks_externally_edited_read_stale(tmp_path):
     target = tmp_path / "game.py"
     target.write_text("print('v1')\n" * 20)
@@ -519,7 +490,7 @@ def test_tool_output_validation_hook_tolerates_string_args():
 
     ctx = HookContext(
         hook_point=HookPoint.AFTER_TOOL_EXECUTION,
-        tool_name="create_file",
+        tool_name="write_file",
         tool_args='{"file_path": "silly_game.py", "content": "print(1)"}',
         tool_result={"success": True, "content": "File created successfully"},
     )
@@ -701,7 +672,7 @@ def test_string_tool_arguments_do_not_crash_turn(tmp_path, monkeypatch):
     agent.set_auto_approve_all(True)
 
     async def go():
-        return await agent.chat("read something", generate_walkthrough=False)
+        return await agent.chat("read something")
 
     result = _run(go())
     assert "'str' object has no attribute 'get'" not in str(result)

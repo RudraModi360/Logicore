@@ -48,7 +48,7 @@ Example Usage:
 """
 
 import asyncio
-from typing import List, Dict, Any, Union, Callable
+from typing import List, Dict, Any, Union, Callable, Optional
 from datetime import datetime
 from logicore.agent.base import Agent
 from logicore.tools.base import BaseTool, ToolResult
@@ -100,6 +100,18 @@ class BasicAgent:
         workspace_root: str = None,
         tool_preset: str = None,
         storage=None,
+        memory=None,
+        model_config: Optional[Dict[str, Any]] = None,
+        context_policy: Optional[Dict[str, Any]] = None,
+        context_profile: Optional[str] = None,
+        context_services: Optional[Dict[str, Any]] = None,
+        context_mode: Optional[str] = None,
+        vision: str = "auto",
+        vision_model: Optional[Any] = None,
+        reasoning_level: str = "medium",
+        save_transcripts: bool = False,
+        custom_instructions: str = "",
+        skill_roots: Optional[List[str]] = None,
         **kwargs
     ):
         """
@@ -126,20 +138,22 @@ class BasicAgent:
         self.debug = debug
         self.custom_tools = tools or []
         self.custom_system_prompt = system_prompt
-        
+        self._custom_instructions = custom_instructions or ""
+        self._workspace_root = workspace_root
+
         # Create the underlying agent.
         # When no tools are provided, default to "chatbot" preset
         # (web_search + datetime + plan + task + skills) — ideal for
         # general-purpose QA / chatbot use cases.
-        # When custom tools are provided, load ONLY those tools.
+        # When custom tools are provided, pass [] to Agent so Agent doesn't
+        # double-register callables that _register_tools() registers below.
         if tools:
-            agent_tools = tools
+            agent_tools = []
             agent_preset = None
         else:
             agent_tools = []
             agent_preset = tool_preset or "chatbot"
-        
-        model_config = kwargs.pop("model_config", None)
+
         self._agent = Agent(
             provider=provider,
             model=model,
@@ -154,7 +168,18 @@ class BasicAgent:
             workspace_root=workspace_root,
             tool_preset=agent_preset,
             storage=storage,
+            memory=memory,
             model_config=model_config,
+            context_policy=context_policy,
+            context_profile=context_profile,
+            context_services=context_services,
+            context_mode=context_mode,
+            vision=vision,
+            vision_model=vision_model,
+            reasoning_level=reasoning_level,
+            save_transcripts=save_transcripts,
+            custom_instructions=self._custom_instructions,
+            skill_roots=skill_roots,
         )
         
         # Register custom tools first (needed for tool descriptions in system prompt)
@@ -168,51 +193,36 @@ class BasicAgent:
         
         # Update agent with final system prompt
         self._agent.default_system_message = self._system_prompt
+        # Persistent memory: this overwrite must not drop the frozen index
+        # section attached during Agent.__init__ (memory= kwarg).
+        _mem_index = getattr(self._agent, "_persistent_memory_index", None)
+        if _mem_index and _mem_index not in self._agent.default_system_message:
+            self._agent.default_system_message = (
+                self._agent.default_system_message.rstrip() + "\n\n" + _mem_index
+            )
         
         # Enable tool support if we have tools
         if self.custom_tools or self._agent.supports_tools:
             self._agent.supports_tools = True
     
     def _build_system_prompt(self) -> str:
-        """Build a Claude-style system prompt based on name and description."""
-        from logicore.config.prompts import _get_task_tracking_section
+        """Build a lean, OS-agnostic system prompt from agent name, description, and tools."""
+        from logicore.config.prompts import (
+            _get_task_tracking_section,
+            build_runtime_env_block,
+        )
         tool_descriptions = self._get_tool_descriptions()
-        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         task_section = _get_task_tracking_section()
-        
-        return f"""You are {self.name}, a custom AI assistant built with the Logicore Framework.
-
-<identity>
-{self.description}
-
-You are designed to be helpful, efficient, and focused on your specific purpose by leveraging the tools you've been given.
-</identity>
-You are logicore bot designed for helping everyone on their specific use cases .
-<tools>
-{tool_descriptions}
-</tools>
-
-{task_section}
-
-<guidelines>
-1. **Use Your Tools**: When a task matches one of your tools, use it. Don't try to do things manually that tools can do.
-
-2. **Be Direct**: Lead with the answer or action, not preamble. Get to the point.
-
-3. **Be Accurate**: If you're unsure, say so. Don't guess or make up information.
-
-4. **Explain When Helpful**: Briefly explain what you're doing when using tools, but don't over-explain obvious things.
-
-5. **Ask for Clarity**: If a request is ambiguous, ask a focused clarifying question.
-</guidelines>
-
-<current_context>
-- Current time: {current_time}
-- Session: Active
-</current_context>
-
-You are ready to help. Use your tools effectively.
-"""
+        parts = [
+            f"You are {self.name}, a custom AI assistant built with the Logicore Framework.",
+            f"## Role\n{self.description}\nUse your available tools directly instead of guessing, verify results before concluding, and stay concise.",
+            tool_descriptions,
+            task_section,
+        ]
+        if self._custom_instructions and self._custom_instructions.strip():
+            parts.append(f"## Custom Instructions\n{self._custom_instructions.strip()}")
+        parts.append(build_runtime_env_block(workspace_root=self._workspace_root))
+        return "\n\n".join(p for p in parts if p)
     
     def _get_tool_descriptions(self) -> str:
         """Get formatted descriptions of all tools with full parameter schema."""
@@ -235,32 +245,53 @@ You are ready to help. Use your tools effectively.
         return _format_tools(tool_schemas)
     
     def _register_tools(self):
-        """Register all custom tools with the agent."""
+        """Register all custom tools with the agent (deduplicated)."""
+        registered_names = {
+            t.get("function", {}).get("name")
+            for t in self._agent.internal_tools
+            if isinstance(t, dict)
+        }
         for tool in self.custom_tools:
             if isinstance(tool, BaseTool):
-                # Already a BaseTool - register via public API
+                if tool.name in registered_names:
+                    continue
                 self._agent.internal_tools.append(tool.schema)
-                self._agent.tool_executor.register_custom_tool(tool.name, tool.run)
+                self._agent.tool_executor.register_custom_tool(
+                    tool.name,
+                    tool.run,
+                    description=tool.description,
+                    schema=tool.schema,
+                    is_read_only=tool.is_read_only(),
+                    is_destructive=tool.is_destructive(),
+                )
+                registered_names.add(tool.name)
             elif callable(tool):
-                # Use base Agent's register_tool_from_function (no duplication)
+                fn_name = getattr(tool, "__name__", None)
+                if fn_name and fn_name in registered_names:
+                    continue
                 self._agent.register_tool_from_function(tool)
+                if fn_name:
+                    registered_names.add(fn_name)
+            elif isinstance(tool, str):
+                if tool in registered_names:
+                    continue
+                self._agent._register_tool_by_name(tool)
+                registered_names.add(tool)
     
     # --- Public API ---
     
-    async def chat(self, message: Union[str, List[Dict[str, Any]]], session_id: str = None, stream: bool = False, generate_walkthrough: bool = True, **kwargs) -> str:
+    async def chat(self, message: Union[str, List[Dict[str, Any]]], session_id: str = None, **kwargs) -> str:
         """
         Send a message and get a response.
         
         Args:
             message: The user's message (str or list with multimodal content)
             session_id: Session ID for conversation context (reuses the "default" session if None)
-            stream: Whether to stream the response
-            generate_walkthrough: Provide a summary of execution at the end
             
         Returns:
             The agent's response
         """
-        return await self._agent.chat(message, session_id=session_id, stream=stream, generate_walkthrough=generate_walkthrough, **kwargs)
+        return await self._agent.chat(message, session_id=session_id, **kwargs)
     
     async def stream_run(self, message: Union[str, List[Dict[str, Any]]], session_id: str = None, **kwargs) -> "AgentRunResult":
         """
@@ -269,6 +300,10 @@ You are ready to help. Use your tools effectively.
         See :meth:`logicore.agent.base.Agent.stream_run` for the event model.
         """
         return await self._agent.stream_run(message, session_id=session_id, **kwargs)
+
+    async def astream(self, message: Union[str, List[Dict[str, Any]]], session_id: str = None, **kwargs) -> "AgentRunResult":
+        """Preferred alias for :meth:`stream_run` returning an ``AgentRunResult``."""
+        return await self._agent.astream(message, session_id=session_id, **kwargs)
 
     async def stream(self, message: Union[str, List[Dict[str, Any]]], session_id: str = None, **kwargs):
         """Async generator yielding :class:`StreamEvent` objects for a run."""
@@ -289,38 +324,41 @@ You are ready to help. Use your tools effectively.
         """
         return self._agent.stream_sync(message, session_id=session_id, on_event=on_event, on_token=on_token, **kwargs)
 
-    def chat_sync(self, message: str, session_id: str = None, generate_walkthrough: bool = True) -> str:
+    def chat_sync(self, message: str, session_id: str = None) -> str:
         """
         Synchronous version of chat.
         
         Args:
             message: The user's message
             session_id: Session ID for conversation context (reuses the "default" session if None)
-            generate_walkthrough: Provide a summary of execution at the end
             
         Returns:
             The agent's response
         """
-        return asyncio.run(self.chat(message, session_id=session_id, generate_walkthrough=generate_walkthrough))
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self.chat(message, session_id=session_id))
+        raise RuntimeError(
+            "chat_sync() cannot be called from within a running event loop. "
+            "Use `await agent.chat(...)` instead."
+        )
     
     def set_callbacks(
         self,
-        on_token: Callable[[str], None] = None,
         on_tool_start: Callable[[str, str, dict], None] = None,
         on_tool_end: Callable[[str, str, Any], None] = None,
         on_final_message: Callable[[str, str], None] = None
     ):
         """
-        Set callbacks for streaming and tool events.
+        Set callbacks for tool and final-message events.
         
         Args:
-            on_token: Called for each streaming token
             on_tool_start: Called when a tool starts (session_id, name, args)
             on_tool_end: Called when a tool ends (session_id, name, result)
             on_final_message: Called when response is complete (session_id, content)
         """
         self._agent.set_callbacks(
-            on_token=on_token,
             on_tool_start=on_tool_start,
             on_tool_end=on_tool_end,
             on_final_message=on_final_message
@@ -364,6 +402,11 @@ You are ready to help. Use your tools effectively.
         return self._agent.get_session(session_id)
     
     @property
+    def agent(self) -> Agent:
+        """Underlying :class:`Agent` instance."""
+        return self._agent
+
+    @property
     def tools(self) -> List[str]:
         """Get list of registered tool names."""
         return [t.get("function", {}).get("name") for t in self._agent.internal_tools]
@@ -401,6 +444,25 @@ You are ready to help. Use your tools effectively.
     async def cleanup(self):
         """Cleanup resources."""
         await self._agent.cleanup()
+
+    def use(self, plugin):
+        """Attach a plugin (e.g. PersistentMemory) to the underlying agent; fluent."""
+        self._agent.use(plugin)
+        if getattr(plugin, "_is_persistent_memory", False):
+            self._memory = plugin
+        return self
+
+    def unuse(self, plugin):
+        """Detach a plugin from the underlying agent; fluent."""
+        self._agent.unuse(plugin)
+        if getattr(self, "_memory", None) is plugin:
+            self._memory = None
+        return self
+
+    @property
+    def memory(self):
+        """The attached PersistentMemory plugin, if any."""
+        return getattr(self, "_memory", None) or getattr(self._agent, "_memory", None)
     
     def load_skill(self, skill):
         """Load a single skill into the agent."""

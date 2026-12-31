@@ -26,36 +26,26 @@ def _get_env(key: str, default: str = None, toml_section: str = None, toml_key: 
 
 def _get_bool(key: str, default: bool = False, toml_section: str = None, toml_key: str = None) -> bool:
     """Get a boolean setting."""
-    val = _raw(key)
+    val = _get_env(key, str(default), toml_section, toml_key)
     if val is None:
-        val = str(default)
+        return default
     return str(val).lower() in ("true", "1", "yes", "on")
 
 
 def _get_int(key: str, default: int, toml_section: str = None, toml_key: str = None) -> int:
     """Get an integer setting."""
-    val = _raw(key)
-    if val is None:
-        val = str(default)
+    val = _get_env(key, str(default), toml_section, toml_key)
     try:
         return int(val)
     except (ValueError, TypeError):
         return default
 
 
-def _get_bool(key: str, default: bool = False, toml_section: str = None, toml_key: str = None) -> bool:
-    """Get boolean setting."""
-    val = _get_env(key, str(default), toml_section, toml_key)
-    if val is None:
-        return default
-    return str(val).lower() in ("true", "1", "yes", "on")
-
-
-def _get_int(key: str, default: int, toml_section: str = None, toml_key: str = None) -> int:
-    """Get integer setting."""
+def _get_float(key: str, default: float, toml_section: str = None, toml_key: str = None) -> float:
+    """Get a float setting, falling back to default on empty or invalid values."""
     val = _get_env(key, str(default), toml_section, toml_key)
     try:
-        return int(val)
+        return float(val)
     except (ValueError, TypeError):
         return default
 
@@ -98,13 +88,8 @@ class PathSettings:
     assets_dir: Path
     lancedb_path: Path
     database_url: str
-    db_password: str
     snapshot_enabled: bool
     media_root: str
-    media_s3_endpoint: Optional[str]
-    media_s3_access_key: Optional[str]
-    media_s3_secret_key: Optional[str]
-    media_s3_region: Optional[str]
 
 
 @dataclass
@@ -237,7 +222,7 @@ class AgentrySettings:
     CONTEXT_MAX_TOKENS: int = field(default_factory=lambda: _get_int("CONTEXT_MAX_TOKENS", 128000, "runtime.context", "max_tokens"))
     """Maximum context window tokens"""
     
-    CONTEXT_COMPRESS_THRESHOLD: float = field(default_factory=lambda: float(_get_env("CONTEXT_COMPRESS_THRESHOLD", "0.85", "runtime.context", "compress_threshold")))
+    CONTEXT_COMPRESS_THRESHOLD: float = field(default_factory=lambda: _get_float("CONTEXT_COMPRESS_THRESHOLD", 0.85, "runtime.context", "compress_threshold"))
     """Trigger compression when usage exceeds this ratio (0.0-1.0)"""
     
     CONTEXT_MAX_HISTORY_MESSAGES: int = field(default_factory=lambda: _get_int("CONTEXT_MAX_HISTORY_MESSAGES", 100, "runtime.context", "max_history_messages"))
@@ -364,13 +349,8 @@ class AgentrySettings:
             assets_dir=_expand(assets) if assets else root / "assets",
             lancedb_path=_expand(lancedb) if lancedb else root / "lancedb_data",
             database_url=db_url,
-            db_password=_raw("LOGICORE_STORAGE_DB_PASSWORD") or "",
             snapshot_enabled=_get_bool("LOGICORE_STORAGE_SNAPSHOT_ENABLED", True),
             media_root=_raw("LOGICORE_STORAGE_MEDIA_ROOT") or str(root / "assets"),
-            media_s3_endpoint=_raw("LOGICORE_STORAGE_S3_ENDPOINT") or None,
-            media_s3_access_key=_raw("LOGICORE_STORAGE_S3_ACCESS_KEY") or None,
-            media_s3_secret_key=_raw("LOGICORE_STORAGE_S3_SECRET_KEY") or None,
-            media_s3_region=_raw("LOGICORE_STORAGE_S3_REGION") or None,
         )
 
     # --- Backwards-compatible storage accessors (delegating to ``paths``) -----
@@ -381,7 +361,8 @@ class AgentrySettings:
 
     @property
     def STORAGE_DB_URL(self) -> str:
-        """Database URL. SQLite if a path, PostgreSQL if postgres://..."""
+        """Database URL (built-in config supports sqlite:// only; external
+        databases plug in as DatabaseBackend subclasses)."""
         return self.paths.database_url
 
     @property
@@ -391,7 +372,7 @@ class AgentrySettings:
 
     @property
     def STORAGE_MEDIA_ROOT(self) -> str:
-        """Binary media root. Local path or s3://bucket/prefix."""
+        """Binary media root (local path for the built-in media backend)."""
         return self.paths.media_root
 
     def to_dict(self) -> dict:
@@ -440,10 +421,6 @@ class AgentrySettings:
             ),
             media=MediaConfig(
                 root=self.STORAGE_MEDIA_ROOT or str(root / "assets"),
-                endpoint_url=self.paths.media_s3_endpoint,
-                aws_access_key_id=self.paths.media_s3_access_key,
-                aws_secret_access_key=self.paths.media_s3_secret_key,
-                region=self.paths.media_s3_region,
             ),
         )
         manager = StorageManager(config)

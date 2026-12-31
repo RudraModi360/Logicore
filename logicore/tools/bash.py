@@ -64,7 +64,7 @@ BLOCKED_COMMAND_PATTERNS: List[Tuple[str, str]] = [
     
     # Scheduled task manipulation
     (r'crontab\s+-r', 'Remove all cron jobs'),
-    (r'at\s+', 'Schedule one-time command'),
+    (r'(?:^|[;&|]\s*)at\s+', 'Schedule one-time command'),
 ]
 
 
@@ -84,32 +84,24 @@ def validate_command(command: str) -> Optional[str]:
     return None
 
 
-class SmartBashParams(BaseModel):
+class BashParams(BaseModel):
     command: str = Field(
         ...,
         description="The command to execute. Python code is auto-detected."
     )
-    purpose: Optional[str] = Field(
+    cwd: Optional[str] = Field(
         None,
-        description="Brief description of what this command does (for learning)"
+        description="Working directory for command execution."
     )
-    working_dir: Optional[str] = Field(
+    timeout: Optional[int] = Field(
         None,
-        description="Working directory for command execution"
-    )
-    workdir: Optional[str] = Field(
-        None,
-        description="Alias for working_dir. Working directory for command execution."
-    )
-    timeout: int = Field(
-        60,
-        description="Timeout in seconds (10-300). Minimum 10s to prevent premature termination."
+        description="Timeout in seconds (default 30, hard cap 300)."
     )
 
 
-class SmartBashTool(BaseTool):
+class BashTool(BaseTool):
     """
-    Enhanced bash/shell command execution.
+    Cross-OS bash/shell command execution.
     
     Features:
     - Auto-detects host OS and uses appropriate shell
@@ -122,29 +114,33 @@ class SmartBashTool(BaseTool):
     description = (
         "Execute shell commands. Auto-detects OS and translates commands between "
         "Unix/PowerShell syntax. Python code is auto-detected and handled via temp files. "
-        "Dangerous commands (rm -rf /, pipe to shell, etc.) are blocked for safety."
+        "Default timeout is 30s (hard cap 300s). Dangerous commands are blocked for safety."
     )
-    args_schema = SmartBashParams
+    args_schema = BashParams
+
+    def is_read_only(self, args=None) -> bool:
+        try:
+            from logicore.agent.shell_classifier import is_read_only_bash
+            cmd = (args or {}).get("command", "") if isinstance(args, dict) else ""
+            return bool(cmd) and is_read_only_bash(cmd)
+        except Exception:
+            return False
+
+    def is_concurrency_safe(self, args=None) -> bool:
+        return self.is_read_only(args)
     
     def __init__(self):
         from .execution import _BashEngine
         self.exec_tool = _BashEngine()
     
-    def run(self, command: str, purpose: str = None, working_dir: str = None,
-            workdir: str = None, timeout: int = 60) -> ToolResult:
+    def run(self, command: str, cwd: str = None, timeout: Optional[int] = None) -> ToolResult:
         # Validate command against blocklist
         block_reason = validate_command(command)
         if block_reason:
             return ToolResult(success=False, error=block_reason)
         
-        # Enforce minimum timeout to prevent premature termination
-        timeout = max(10, min(timeout, 300))
-        # Support both working_dir and workdir (model sometimes uses wrong name)
-        cwd = working_dir or workdir
-        result = self.exec_tool.run(
+        return self.exec_tool.run(
             command=command,
             working_directory=cwd,
-            timeout=timeout
+            timeout=timeout,
         )
-        
-        return result

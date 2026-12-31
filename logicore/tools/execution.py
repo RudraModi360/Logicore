@@ -3,15 +3,73 @@ import os
 import sys
 import platform
 import re
+import signal
 import tempfile
 import threading
 import time
 import queue
 from typing import Literal, Optional, Dict, List, Any
 from pydantic import BaseModel, Field
-from .base import BaseTool, ToolResult
+from .base import BaseTool, ToolResult, child_process_env
 from .bash import validate_command
 from logicore.stream.events import StreamEvent, StreamEventType, get_current_emitter
+
+
+DEFAULT_BASH_TIMEOUT = max(1, int(os.environ.get("LOGICORE_BASH_TIMEOUT", "30") or 30))
+MAX_BASH_TIMEOUT = max(DEFAULT_BASH_TIMEOUT, int(os.environ.get("LOGICORE_BASH_TIMEOUT_MAX", "300") or 300))
+MAX_BASH_OUTPUT_BYTES = max(1024, int(os.environ.get("LOGICORE_BASH_MAX_OUTPUT_BYTES", "1000000") or 1000000))
+
+
+def _terminate_process_tree(process: subprocess.Popen, grace_seconds: float = 0.5) -> None:
+    """Terminate a process AND all its descendants cleanly on Windows, macOS, and Linux."""
+    if process is None or process.poll() is not None:
+        return
+    if platform.system().lower() == "windows":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        return
+    # POSIX: kill the entire process group created via start_new_session=True
+    try:
+        pgid = os.getpgid(process.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        deadline = time.monotonic() + grace_seconds
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                return
+            time.sleep(0.05)
+        os.killpg(pgid, signal.SIGKILL)
+    except Exception:
+        try:
+            process.kill()
+        except Exception:
+            pass
+
+
+def _trim_incomplete_utf8(data: bytes) -> bytes:
+    """Drop an incomplete trailing UTF-8 sequence created by byte-cap truncation."""
+    if not data:
+        return data
+    tail = data[-4:]
+    for drop in range(1, min(4, len(tail) + 1)):
+        byte = tail[-drop]
+        if (byte & 0xC0) == 0xC0:
+            expected = 4 if (byte & 0xF8) == 0xF0 else (3 if (byte & 0xF0) == 0xE0 else 2)
+            if drop < expected:
+                return data[:-drop]
+            return data
+        if (byte & 0x80) == 0:
+            return data
+    return data
 
 
 # --- Background Process Manager ---
@@ -41,7 +99,7 @@ class BackgroundProcessManager:
     def _reader_thread(self, proc_id: str, stream_name: str, stream):
         """Background thread to read output from a process stream."""
         try:
-            for line in iter(stream.readline, ''):
+            for line in iter(stream.readline, b''):
                 if not line:
                     break
                 decoded_line = line.decode('utf-8', errors='replace').rstrip('\n\r')
@@ -95,6 +153,7 @@ class BackgroundProcessManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=cwd,
+                env=child_process_env(),
                 creationflags=creation_flags if platform.system().lower() == 'windows' else 0,
                 start_new_session=platform.system().lower() != 'windows'
             )
@@ -292,31 +351,35 @@ class BackgroundProcessManager:
             return result
     
     def kill_process(self, proc_id: str) -> bool:
-        """Kill a background process by ID."""
+        """Kill a background process (and its descendant tree) by ID."""
         with self._lock:
             process = self._processes.get(proc_id)
-            if process:
+        if not process:
+            return False
+        try:
+            _terminate_process_tree(process)
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
                 try:
-                    process.terminate()
-                    # Wait briefly then force kill if needed
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                    if proc_id in self._process_info:
-                        self._process_info[proc_id]["status"] = "killed"
-                    return True
+                    process.kill()
                 except Exception:
-                    return False
+                    pass
+            with self._lock:
+                if proc_id in self._process_info:
+                    self._process_info[proc_id]["status"] = "killed"
+            return True
+        except Exception:
             return False
     
     def kill_all(self) -> int:
         """Kill all background processes. Returns count of killed processes."""
         killed = 0
         with self._lock:
-            for proc_id in list(self._processes.keys()):
-                if self.kill_process(proc_id):
-                    killed += 1
+            proc_ids = list(self._processes.keys())
+        for proc_id in proc_ids:
+            if self.kill_process(proc_id):
+                killed += 1
         return killed
     
     def cleanup(self):
@@ -717,27 +780,23 @@ def _get_shell_command(shell: str, command: str, cwd: str = None) -> list:
     """
     os_name = _detect_host_os()
     
-    # Auto-translate command to target shell syntax
+    # Auto-translate command to target shell syntax, then re-validate so
+    # translations (e.g. PowerShell Remove-Item -> rm -rf) cannot bypass guards.
     translated_command = _auto_translate_command(command, shell)
+    post_block = validate_command(translated_command)
+    if post_block:
+        raise ValueError(post_block)
+    post_host_err = _validate_host_safety(translated_command)
+    if post_host_err:
+        raise ValueError(post_host_err)
     
     if shell == 'powershell':
-        # PowerShell: use -Command for inline commands
-        if cwd:
-            # Prepend cd to command
-            ps_cmd = ['powershell', '-NoProfile', '-Command', f"Set-Location '{cwd}'; {translated_command}"]
-        else:
-            ps_cmd = ['powershell', '-NoProfile', '-Command', translated_command]
-        return ps_cmd
+        return ['powershell', '-NoProfile', '-Command', translated_command]
     
     elif shell == 'cmd':
-        # CMD: use /c
-        cmd_list = ['cmd', '/c', translated_command]
-        return cmd_list
+        return ['cmd', '/c', translated_command]
     
     else:
-        # bash (Linux/macOS)
-        if cwd:
-            return ['bash', '-c', f"cd '{cwd}' && {translated_command}"]
         return ['bash', '-c', translated_command]
 
 
@@ -760,9 +819,12 @@ class _BashEngineParams(BaseModel):
         None, 
         description='Alias for working_directory. Directory where command should run.'
     )
-    timeout: int = Field(
-        300, 
-        description='Max execution time in seconds (10-300). Minimum 10s to prevent premature termination.'
+    timeout: Optional[int] = Field(
+        None, 
+        description=(
+            f'Max execution time in seconds (default {DEFAULT_BASH_TIMEOUT}, '
+            f'hard cap {MAX_BASH_TIMEOUT}).'
+        ),
     )
     ignore_error: bool = Field(
         False, 
@@ -773,69 +835,320 @@ class _BashEngineParams(BaseModel):
         description='If True, run command in background and return immediately with process ID. Use list_processes/kill_process to manage.'
     )
 
+_HOST_SCAN_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:find|ls|dir|get-childitem|gci)\b[^|;&\n]*?"
+    r"(?:\s/(?:\s|$|[|;&])|\s/(?:System|etc|boot|sys|proc|dev|usr/sbin|sbin|root|Volumes)(?:/|\s|$|[|;&])"
+    r"|\s[A-Za-z]:\\(?:Windows|Program Files|Boot|Recovery)(?:\\|\s|$|[|;&]))",
+    re.IGNORECASE,
+)
+_BAD_CD_RE = re.compile(r"^\s*(?:cd|set-location|sl)\s+(?:/home/user\b|/(?:\s|$|[;&|]))", re.IGNORECASE)
+_EARLY_PIPE_RE = re.compile(r"\|\s*(?:head|sed\s+-n|grep\s+-[^\s]*m|select-object\s+-first|select\s+-first)\b", re.IGNORECASE)
+_BASH_HARD_ERROR_RE = re.compile(
+    r"(?:No such file or directory|Permission denied|command not found|not found|"
+    r"invalid option|unrecognized option|illegal option|syntax error|Traceback \(most recent call last\)|"
+    r"Is a directory|Cannot open|binary file matches)",
+    re.IGNORECASE,
+)
+_BENIGN_EXIT1_COMMANDS = frozenset({
+    "grep", "egrep", "fgrep", "rg", "diff", "cmp", "test", "[",
+    "select-string", "sls", "compare-object", "findstr", "fc",
+})
+
+
+def _is_benign_exit1(command: str, returncode: int, timed_out: bool, truncated: bool, output: str) -> bool:
+    """Whether exit code 1 is a valid negative result (e.g. grep 0 matches, diff differs).
+
+    Examines ONLY the final sequential clause so an earlier grep never masks a later failure.
+    """
+    if returncode != 1 or timed_out or truncated:
+        return False
+    if output and _BASH_HARD_ERROR_RE.search(output):
+        return False
+    clauses = [c.strip() for c in re.split(r"\s*(?:&&|\|\||;|\n)\s*", command or "") if c.strip()]
+    if not clauses:
+        return False
+    pipe_segments = [s.strip() for s in re.split(r"\s*\|\s*", clauses[-1]) if s.strip()]
+    for seg in pipe_segments:
+        cleaned = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+", "", seg).strip()
+        tok = cleaned.split(None, 1)[0] if cleaned else ""
+        base = os.path.basename(tok).lower().removesuffix(".exe")
+        if base in _BENIGN_EXIT1_COMMANDS:
+            return True
+    return False
+
+
+def _short_cwd(cwd: str) -> str:
+    try:
+        from .filesystem import get_workspace_root
+        ws = get_workspace_root()
+        if ws:
+            real_cwd = os.path.realpath(cwd)
+            if os.path.commonpath([real_cwd, ws]) == ws:
+                rel = os.path.relpath(real_cwd, ws)
+                return "." if rel == "." else rel
+    except Exception:
+        pass
+    return os.path.basename(cwd) or cwd
+
+
+def _format_bash_header(
+    label: str,
+    returncode: Optional[int],
+    elapsed: float,
+    cwd: str,
+    timeout: int,
+    *,
+    timed_out: bool = False,
+    pipe_closed: bool = False,
+    benign_exit1: bool = False,
+) -> str:
+    disp = _short_cwd(cwd)
+    if timed_out:
+        return f"[{label} timeout after {timeout}s | {elapsed:.2f}s | cwd {disp}]"
+    if pipe_closed:
+        return f"[{label} exit 0 (pipe closed early) | {elapsed:.2f}s | cwd {disp}]"
+    if benign_exit1:
+        return f"[{label} exit 1 (no matches/diff) | {elapsed:.2f}s | cwd {disp}]"
+    return f"[{label} exit {returncode} | {elapsed:.2f}s | cwd {disp}]"
+
+
+def _validate_host_safety(command: str) -> Optional[str]:
+    stripped = (command or "").strip()
+    if not stripped:
+        return "bash needs a non-empty command"
+    if _HOST_SCAN_RE.search(stripped):
+        return (
+            "Searching outside the workspace (e.g. 'find /' or host system directories) "
+            "is not allowed; stay inside the current workspace ('.')."
+        )
+    if _BAD_CD_RE.search(stripped):
+        return (
+            "Never cd to '/home/user' or '/'; bash already runs in the workspace root ('.'). "
+            "Run your command directly with relative paths."
+        )
+    return None
+
+
+def _run_bash_code_result(
+    label: str,
+    command: str,
+    cwd: str,
+    timeout: int,
+    elapsed: float,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    timed_out: bool,
+    truncated: bool,
+    ignore_error: bool,
+    *,
+    allow_benign_and_pipe: bool = True,
+) -> ToolResult:
+    stdout = stdout.strip()
+    stderr = stderr.strip()
+    body_parts = []
+    if stdout:
+        body_parts.append(stdout)
+    if stderr:
+        body_parts.append(f"STDERR:\n{stderr}" if stdout else f"STDERR:\n{stderr}")
+    combined = "\n".join(body_parts)
+    pipe_closed = (
+        allow_benign_and_pipe
+        and not timed_out
+        and not truncated
+        and returncode == 141
+        and bool(combined)
+        and bool(_EARLY_PIPE_RE.search(command))
+    )
+    benign_exit1 = (
+        allow_benign_and_pipe
+        and _is_benign_exit1(command, returncode, timed_out, truncated, combined)
+    )
+    header = _format_bash_header(
+        label, returncode, elapsed, cwd, timeout,
+        timed_out=timed_out, pipe_closed=pipe_closed, benign_exit1=benign_exit1,
+    )
+    if timed_out:
+        body = combined or "(no output before timeout)"
+    elif benign_exit1:
+        body = combined or "(no matches)"
+    else:
+        body = combined or "(no output)"
+    notes = [f"[{label} output truncated at {MAX_BASH_OUTPUT_BYTES} bytes]"] if truncated else []
+    text = header + "\n" + body + ("\n" + "\n".join(notes) if notes else "")
+    eff_exit = None if timed_out else (0 if pipe_closed else returncode)
+    meta: Dict[str, Any] = {
+        "cwd": cwd,
+        "timeout": timeout,
+        "timed_out": timed_out,
+        "truncated": truncated,
+        "duration": round(elapsed, 3),
+        "exit_code": eff_exit,
+        "benign_exit1": benign_exit1,
+    }
+    if benign_exit1:
+        meta["outcome"] = "done-negative"
+    if timed_out:
+        return ToolResult(
+            success=False,
+            content=text,
+            error=(
+                f"{label.capitalize()} timed out after {timeout}s and the process tree was terminated. "
+                "For long-running servers or watchers, run with background=True."
+            ),
+            meta=meta,
+        )
+    if truncated:
+        return ToolResult(
+            success=False,
+            content=text,
+            error=f"{label.capitalize()} output exceeded {MAX_BASH_OUTPUT_BYTES} bytes and was terminated.",
+            meta=meta,
+        )
+    ok = (returncode == 0 or pipe_closed or benign_exit1 or ignore_error)
+    if ok:
+        return ToolResult(success=True, content=text, meta=meta)
+    return ToolResult(
+        success=False,
+        content=text,
+        error=f"Command failed (Exit Code {returncode})",
+        meta=meta,
+    )
+
+
 def _stream_subprocess(
     cmd_list: list,
     cwd: str,
     timeout: int,
     emitter=None,
+    max_output_bytes: int = MAX_BASH_OUTPUT_BYTES,
 ) -> tuple:
     """
-    Execute a subprocess with real-time line-by-line output streaming.
+    Execute a subprocess with real-time streaming, dual-layer timeout, output
+    byte cap, and cross-OS process-tree termination.
 
-    Returns (returncode, stdout_text, stderr_text).
-    If *emitter* is provided, each line of stdout/stderr is emitted as a
-    TOOL_OUTPUT StreamEvent so the UI can display progress live.
+    Replicates context_agent's monotonic deadline + byte-cap kill pattern using
+    threaded readers (works identically on Windows, macOS, and Linux — unlike
+    ``select.select`` on pipes, which fails on Windows).
+
+    Returns ``(returncode, stdout_text, stderr_text, timed_out, truncated)``.
     """
-    stdout_lines: List[str] = []
-    stderr_lines: List[str] = []
-    lock = threading.Lock()
+    stdout_chunks: List[bytes] = []
+    stderr_chunks: List[bytes] = []
+    out_q: queue.Queue = queue.Queue()
+    total_bytes = 0
+    timed_out = False
+    truncated = False
 
-    def _reader(stream, dest, stream_name):
+    def _reader(stream, stream_name):
         try:
-            for raw in iter(stream.readline, b''):
-                if not raw:
+            while True:
+                chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.readline()
+                if not chunk:
                     break
-                line = raw.decode('utf-8', errors='replace').rstrip('\n\r')
-                with lock:
-                    dest.append(line)
-                if emitter:
-                    try:
-                        emitter.emit(StreamEvent.create(
-                            StreamEventType.TOOL_OUTPUT,
-                            {"stream": stream_name, "line": line},
-                        ))
-                    except Exception:
-                        pass
+                out_q.put((stream_name, chunk))
         except Exception:
             pass
         finally:
+            out_q.put((stream_name, None))
             try:
                 stream.close()
             except Exception:
                 pass
 
-    process = subprocess.Popen(
-        cmd_list,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=cwd,
-    )
+    is_windows = platform.system().lower() == "windows"
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "cwd": cwd,
+        # Subprocess-scoped env (S-07): parent agent's approval timeout /
+        # allow-list from the active ToolContext, never via os.environ.
+        "env": child_process_env(),
+    }
+    if is_windows:
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
 
-    t_out = threading.Thread(target=_reader, args=(process.stdout, stdout_lines, "stdout"), daemon=True)
-    t_err = threading.Thread(target=_reader, args=(process.stderr, stderr_lines, "stderr"), daemon=True)
+    process = subprocess.Popen(cmd_list, **popen_kwargs)
+
+    t_out = threading.Thread(target=_reader, args=(process.stdout, "stdout"), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(process.stderr, "stderr"), daemon=True)
     t_out.start()
     t_err.start()
 
+    started = time.monotonic()
+    deadline = started + max(1, int(timeout))
+    open_streams = 2
+    partial_lines = {"stdout": b"", "stderr": b""}
+
     try:
-        process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+        while open_streams > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _terminate_process_tree(process)
+                break
+            try:
+                stream_name, chunk = out_q.get(timeout=min(0.05, remaining))
+            except queue.Empty:
+                if process.poll() is not None and not t_out.is_alive() and not t_err.is_alive():
+                    break
+                continue
+            if chunk is None:
+                open_streams -= 1
+                continue
+            dest = stdout_chunks if stream_name == "stdout" else stderr_chunks
+            if total_bytes + len(chunk) > max_output_bytes:
+                room = max(0, max_output_bytes - total_bytes)
+                if room:
+                    dest.append(chunk[:room])
+                    total_bytes += room
+                truncated = True
+                _terminate_process_tree(process)
+                break
+            dest.append(chunk)
+            total_bytes += len(chunk)
+            if emitter:
+                buf = partial_lines[stream_name] + chunk
+                lines = buf.split(b"\n")
+                partial_lines[stream_name] = lines.pop()
+                for raw_line in lines:
+                    try:
+                        emitter.emit(StreamEvent.create(
+                            StreamEventType.TOOL_OUTPUT,
+                            {"stream": stream_name, "line": raw_line.decode("utf-8", errors="replace").rstrip("\r")},
+                        ))
+                    except Exception:
+                        pass
+    finally:
+        if process.poll() is None:
+            remaining = deadline - time.monotonic()
+            try:
+                process.wait(timeout=max(0.0, min(remaining, 1.0)))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_tree(process)
+                try:
+                    process.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
 
-    t_out.join(timeout=5)
-    t_err.join(timeout=5)
-
-    return process.returncode, "\n".join(stdout_lines), "\n".join(stderr_lines)
+    raw_out = b"".join(stdout_chunks)
+    raw_err = b"".join(stderr_chunks)
+    if truncated:
+        raw_out = _trim_incomplete_utf8(raw_out)
+        raw_err = _trim_incomplete_utf8(raw_err)
+    return (
+        process.returncode,
+        raw_out.decode("utf-8", errors="replace"),
+        raw_err.decode("utf-8", errors="replace"),
+        timed_out,
+        truncated,
+    )
 
 
 # --- Tools ---
@@ -857,10 +1170,10 @@ class _BashEngine(BaseTool):
     - Use any OS commands - they will be auto-translated
     - For complex Python, this engine auto-detects and handles it
 
-    Internal engine for SmartBashTool (the registered `bash` tool);
+    Internal engine for BashTool (the registered `bash` tool);
     not exposed as a separate tool in the toolset.
     """
-    # Internal engine backing SmartBashTool (the registered `bash` tool).
+    # Internal engine backing BashTool (the registered `bash` tool).
     # Not registered/exposed as a separate tool.
     name = "bash"
     description = (
@@ -874,36 +1187,25 @@ class _BashEngine(BaseTool):
         """Execute Python code by writing to a temp file."""
         emitter = get_current_emitter()
         try:
+            t0 = time.monotonic()
             fd, tmp_path = tempfile.mkstemp(suffix='.py')
             try:
                 os.chmod(tmp_path, 0o600)
                 with os.fdopen(fd, 'w', encoding='utf-8') as tmp:
                     tmp.write(code)
 
-                returncode, stdout, stderr = _stream_subprocess(
+                returncode, stdout, stderr, timed_out, truncated = _stream_subprocess(
                     [sys.executable, '-u', tmp_path], cwd, timeout, emitter,
                 )
             finally:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
 
-            stdout = stdout.strip()
-            stderr = stderr.strip()
-            output_parts = []
-            if stdout:
-                output_parts.append(f"STDOUT:\n{stdout}")
-            if stderr:
-                output_parts.append(f"STDERR:\n{stderr}")
-            output = "\n".join(output_parts) if output_parts else "(No output)"
-
-            if returncode == 0 or ignore_error:
-                return ToolResult(success=True, content=output)
-            else:
-                return ToolResult(
-                    success=False, 
-                    content=output, 
-                    error=f"Python execution failed (Exit Code {returncode})"
-                )
+            return _run_bash_code_result(
+                "python", code, cwd, timeout, time.monotonic() - t0,
+                returncode, stdout, stderr, timed_out, truncated, ignore_error,
+                allow_benign_and_pipe=False,
+            )
 
         except Exception as e:
             return ToolResult(success=False, error=f"Failed to execute Python code: {e}")
@@ -914,32 +1216,59 @@ class _BashEngine(BaseTool):
         shell: str = None,
         working_directory: str = None, 
         workdir: str = None,
-        timeout: int = 300, 
+        timeout: Optional[int] = None, 
         ignore_error: bool = False,
         background: bool = False
     ) -> ToolResult:
+        os_name = _detect_host_os()
         try:
-            # Enforce minimum timeout to prevent premature termination
-            timeout = max(10, min(timeout, 300))
+            # Dual-layer timeout matching context_agent: default 30s, hard cap 300s.
+            raw_timeout = DEFAULT_BASH_TIMEOUT if timeout is None else int(timeout)
+            timeout = max(1, min(raw_timeout, MAX_BASH_TIMEOUT))
             
-            # Validate command against blocklist
+            # Validate command against blocklist & OS-agnostic host-scan/bad-cd guards
             block_reason = validate_command(command)
             if block_reason:
                 return ToolResult(success=False, error=block_reason)
-            
+            safety_err = _validate_host_safety(command)
+            if safety_err:
+                return ToolResult(success=False, error=safety_err)
+
             # Support both working_directory and workdir
             cwd_path = working_directory or workdir
-            # Normalize working directory
-            cwd = os.path.abspath(cwd_path) if cwd_path else os.getcwd()
+            if cwd_path:
+                from logicore.tools.filesystem import validate_path
+                cwd_ok, cwd_err = validate_path(cwd_path)
+                if not cwd_ok:
+                    return ToolResult(success=False, error=f"Invalid working directory: {cwd_err}")
+                cwd = os.path.realpath(cwd_path)
+            else:
+                cwd = os.getcwd()
             if not os.path.exists(cwd):
                 return ToolResult(success=False, error=f"Working directory does not exist: {cwd}")
+            if not os.path.isdir(cwd):
+                return ToolResult(success=False, error=f"Working directory is not a directory: {cwd}")
+
+            # Strip redundant leading `cd <rel_cwd> &&` when cwd is already that subdirectory
+            if cwd_path:
+                rel_cwd = os.path.normpath(str(cwd_path).strip()).replace("\\", "/")
+                if rel_cwd not in ("", ".") and not os.path.isabs(rel_cwd):
+                    command = re.sub(
+                        rf"^\s*cd\s+(?:\./)?{re.escape(rel_cwd)}/?\s*&&\s*",
+                        "",
+                        command,
+                    )
 
             # Determine shell
             if shell is None:
                 shell = _get_default_shell()
 
-            # Build shell command
-            cmd_list = _get_shell_command(shell, command, cwd)
+            # Auto-detect Python code before building shell command (incl. background)
+            if background and _is_likely_python_code(command):
+                py_exe = sys.executable or "python3"
+                cmd_list = [py_exe, "-c", command]
+            else:
+                cmd_list = _get_shell_command(shell, command, cwd)
 
             # Handle background execution
             if background:
@@ -958,32 +1287,19 @@ class _BashEngine(BaseTool):
             if _is_likely_python_code(command):
                 return self._run_python_code(command, cwd, timeout, ignore_error)
 
-            # Execute with streaming output
+            # Execute with streaming output, dual-layer timeout & byte cap
             emitter = get_current_emitter()
-            returncode, stdout, stderr = _stream_subprocess(
+            t0 = time.monotonic()
+            returncode, stdout, stderr, timed_out, truncated = _stream_subprocess(
                 cmd_list, cwd, timeout, emitter,
             )
-
-            stdout = stdout.strip()
-            stderr = stderr.strip()
-            output_parts = []
-            if stdout:
-                output_parts.append(f"STDOUT:\n{stdout}")
-            if stderr:
-                output_parts.append(f"STDERR:\n{stderr}")
-            output = "\n".join(output_parts) if output_parts else "(No output)"
-
-            if returncode == 0 or ignore_error:
-                return ToolResult(success=True, content=output)
-            else:
-                return ToolResult(
-                    success=False, 
-                    content=output, 
-                    error=f"Command failed (Exit Code {returncode})"
-                )
+            return _run_bash_code_result(
+                "bash", command, cwd, timeout, time.monotonic() - t0,
+                returncode, stdout, stderr, timed_out, truncated, ignore_error,
+                allow_benign_and_pipe=True,
+            )
 
         except FileNotFoundError:
-            os_name = _detect_host_os()
             return ToolResult(
                 success=False, 
                 error=f"Shell '{shell}' not found on {os_name}. Ensure it is installed and in PATH."
@@ -1027,6 +1343,12 @@ class ListProcessesTool(BaseTool):
         "Use with kill_process to manage background tasks."
     )
     args_schema = ListProcessesParams
+
+    def is_read_only(self, args=None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args=None) -> bool:
+        return True
 
     def run(self) -> ToolResult:
         processes = background_manager.list_processes()
@@ -1094,6 +1416,12 @@ class GetProcessInfoTool(BaseTool):
     )
     args_schema = GetProcessInfoParams
 
+    def is_read_only(self, args=None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args=None) -> bool:
+        return True
+
     def run(self, process_id: str) -> ToolResult:
         info = background_manager.get_process_info(process_id)
         if not info:
@@ -1144,6 +1472,12 @@ class GetProcessOutputTool(BaseTool):
         "By default shows the last 50 lines of combined output."
     )
     args_schema = GetProcessOutputParams
+
+    def is_read_only(self, args=None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args=None) -> bool:
+        return True
 
     def run(self, process_id: str, stream: str = "both", last_n_lines: int = 50) -> ToolResult:
         output = background_manager.get_process_output(process_id, stream=stream, last_n_lines=last_n_lines)
@@ -1201,6 +1535,12 @@ class TailProcessOutputTool(BaseTool):
         "Quick way to see recent activity of a background process."
     )
     args_schema = TailProcessOutputParams
+
+    def is_read_only(self, args=None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args=None) -> bool:
+        return True
 
     def run(self, process_id: str, lines: int = 20) -> ToolResult:
         output = background_manager.tail_output(process_id, lines=lines)

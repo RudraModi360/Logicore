@@ -261,7 +261,7 @@ class ModelAvailabilityService:
         with self._lock:
             health = self._providers.get(provider_id)
             if not health:
-                return FailureCategory.UNKNOWN
+                return self._classify_failure(error)
             
             # Classify the failure
             if category is None:
@@ -337,72 +337,108 @@ class ModelAvailabilityService:
     # Failure Classification
     # -------------------------------------------------------------------------
     
+    @staticmethod
+    def _has_status_code(error: Exception, error_str: str, codes: tuple[str, ...]) -> bool:
+        import re as _re
+
+        for attr in ("status_code", "status"):
+            val = getattr(error, attr, None)
+            if val is not None and str(val) in codes:
+                return True
+        resp = getattr(error, "response", None)
+        if resp is not None:
+            sc = getattr(resp, "status_code", None)
+            if sc is not None and str(sc) in codes:
+                return True
+        pattern = r"\b(?:" + "|".join(codes) + r")\b"
+        return bool(_re.search(pattern, error_str))
+
     def _classify_failure(self, error: Exception) -> FailureCategory:
-        """Classify an exception into a failure category."""
+        """Classify an exception into a failure category (word-boundary safe)."""
         error_str = str(error).lower()
         error_type = type(error).__name__.lower()
-        
+
         # Rate limiting
-        if any(x in error_str for x in ['rate limit', 'ratelimit', '429', 'too many requests', 'quota']):
-            if 'quota' in error_str and 'exceeded' in error_str:
+        if (
+            self._has_status_code(error, error_str, ("429",))
+            or any(x in error_str for x in ("rate limit", "ratelimit", "too many requests", "quota"))
+        ):
+            if "quota" in error_str and "exceeded" in error_str:
                 return FailureCategory.QUOTA_EXCEEDED
             return FailureCategory.RATE_LIMIT
-        
+
         # Authentication / Authorization
-        if any(x in error_str for x in ['401', '403', 'unauthorized', 'authentication', 'invalid api key', 'invalid_api_key']):
+        if (
+            self._has_status_code(error, error_str, ("401", "403"))
+            or any(x in error_str for x in ("unauthorized", "authentication", "invalid api key", "invalid_api_key"))
+        ):
             return FailureCategory.AUTH
-        
+
         # Model not found
-        if any(x in error_str for x in ['model not found', 'model_not_found', '404', 'does not exist', 'deployment not found']):
+        if (
+            self._has_status_code(error, error_str, ("404",))
+            or any(x in error_str for x in ("model not found", "model_not_found", "does not exist", "deployment not found"))
+        ):
             return FailureCategory.MODEL_NOT_FOUND
-        
-        # Invalid request
-        if any(x in error_str for x in ['400', 'bad request', 'invalid', 'validation error', 'malformed']):
+
+        # IncompleteOutput / server_capped belong to TurnRecoveryController (never blind transport retry)
+        if error_type == "incompleteoutput" or bool(getattr(error, "server_capped", False)):
             return FailureCategory.INVALID_REQUEST
-        
+
+        # Invalid / oversized request
+        if (
+            self._has_status_code(error, error_str, ("400", "413"))
+            or any(
+                x in error_str
+                for x in (
+                    "bad request", "invalid", "validation error", "malformed",
+                    "payload too large", "request entity too large", "request too large",
+                    "context length", "context_length", "context window exceeded",
+                )
+            )
+        ):
+            return FailureCategory.INVALID_REQUEST
+
         # Server errors
-        if any(x in error_str for x in ['500', '502', '503', '504', 'internal server', 'service unavailable', 'bad gateway']):
+        if (
+            self._has_status_code(error, error_str, ("500", "502", "503", "504"))
+            or any(x in error_str for x in ("internal server", "service unavailable", "bad gateway"))
+        ):
             return FailureCategory.SERVER_ERROR
-        
+
         # Network errors
-        if any(x in error_type for x in ['connection', 'network', 'dns', 'socket']):
+        if any(x in error_type for x in ("connection", "network", "dns", "socket")):
             return FailureCategory.NETWORK
-        if any(x in error_str for x in ['connection', 'network error', 'unreachable', 'refused']):
+        if any(x in error_str for x in ("connection", "network error", "unreachable", "refused")):
             return FailureCategory.NETWORK
-        
+
         # Timeout
-        if any(x in error_str for x in ['timeout', 'timed out', 'deadline']):
+        if any(x in error_str for x in ("timeout", "timed out", "deadline")):
             return FailureCategory.TIMEOUT
-        if 'timeout' in error_type:
+        if "timeout" in error_type:
             return FailureCategory.TIMEOUT
-        
+
         return FailureCategory.UNKNOWN
-    
+
     def _determine_health_state(
-        self, 
-        health: ProviderHealth, 
-        category: FailureCategory
+        self,
+        health: ProviderHealth,
+        category: FailureCategory,
     ) -> HealthState:
-        """Determine the new health state based on failure category and history."""
-        # Terminal failures immediately mark provider as terminal
+        """Determine the new health state honoring configured thresholds."""
         if category in (
-            FailureCategory.AUTH, 
+            FailureCategory.AUTH,
             FailureCategory.QUOTA_EXCEEDED,
-            FailureCategory.MODEL_NOT_FOUND
+            FailureCategory.MODEL_NOT_FOUND,
         ):
             return HealthState.UNHEALTHY_TERMINAL
-        
-        # Check consecutive failure thresholds
+
         if health.consecutive_failures >= self.config.terminal_threshold:
             return HealthState.UNHEALTHY_TERMINAL
-        
+
         if health.consecutive_failures >= self.config.failure_threshold:
             return HealthState.COOLDOWN
-        
-        # Single failure, apply short cooldown
-        if health.consecutive_failures >= 1:
-            return HealthState.COOLDOWN
-        
+
         return HealthState.UNHEALTHY_RETRY
     
     def _calculate_cooldown(

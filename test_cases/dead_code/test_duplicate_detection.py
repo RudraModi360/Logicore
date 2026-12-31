@@ -24,8 +24,8 @@ from typing import Any
 import pytest
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-LOGICORE_ROOT = Path(r"D:\Scratchy\logicore")
-PROJECT_ROOT = Path(r"D:\Scratchy")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+LOGICORE_ROOT = PROJECT_ROOT / "logicore"
 assert LOGICORE_ROOT.exists(), f"Logicore source not found at {LOGICORE_ROOT}"
 
 # Names so common that reporting them as duplicates is noise
@@ -82,13 +82,13 @@ KNOWN_HIERARCHIES: dict[str, set[str]] = {
                         "AzureGateway", "ResilientGateway"},
     # Tool hierarchy (ABC)
     "BaseTool": {
-        "ReadFileTool", "CreateFileTool", "EditFileTool", "DeleteFileTool",
-        "ListFilesTool", "SearchFilesTool", "FastGrepTool",
+        "ReadFileTool", "WriteFileTool", "EditFileTool", "DeleteFileTool",
+        "ListFilesTool", "SearchFilesTool", "SearchTextTool",
         "_BashEngine", "ListProcessesTool",
         "KillProcessTool", "GetProcessInfoTool", "GetProcessOutputTool",
         "TailProcessOutputTool", "WatchProcessTool",
         "WebSearchTool", "UrlFetchTool", "ImageSearchTool",
-        "SmartBashTool", "DateTimeTool", "NotesTool", "ThinkTool",
+        "BashTool", "DateTimeTool", "NotesTool", "ThinkTool",
         "GitCommandTool", "ReadDocumentTool", "ConvertDocumentTool",
         "MediaSearchTool",
         "AddCronJobTool", "ListCronJobsTool", "RemoveCronJobTool", "GetCronsTool",

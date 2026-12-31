@@ -122,6 +122,13 @@ class SessionMetrics:
     total_duration_ms: float = 0.0
     response_times_ms: List[float] = field(default_factory=list)
     
+    # Cache metrics
+    cache_requests: int = 0
+    cache_hits: int = 0
+    cache_misses: int = 0
+    cache_tokens_saved: int = 0
+    cache_cost_saved: float = 0.0
+
     # Session tracking
     started_at: Optional[datetime] = None
     last_request_at: Optional[datetime] = None

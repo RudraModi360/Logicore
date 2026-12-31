@@ -7,15 +7,18 @@ execution path, replacing the dual execution pattern.
 
 import sys
 import os
+import re
 import time
 import json
 import asyncio
+import contextvars
 import inspect
+import threading
 from enum import Enum
-from typing import Dict, Any, Callable, List, Optional
+from typing import Dict, Any, Callable, List, Optional, Tuple
 import logging
 
-from logicore.tools import execute_tool, SAFE_TOOLS
+from logicore.tools import execute_tool, SAFE_TOOLS, DANGEROUS_TOOLS, APPROVAL_REQUIRED_TOOLS
 from logicore.tools.dedup import result_cache, semantic_analyzer, hash_tool_call
 from logicore.utils.colors import (
     colored, success, error, warning, info, bold, label, 
@@ -64,6 +67,133 @@ _NON_CACHABLE_TOOLS = {
     "git_command"
 }
 
+# Read-only or filesystem tools whose outputs are bound to per-session storage,
+# live frames, or mutable disk state (eviction/mtime) and must not be reused from
+# the cross-session, mtime-blind global result cache.
+_SESSION_SCOPED_TOOLS = {
+    "view_image",
+    "read_file",
+    "write_file",
+    "write_file_chunked",
+    "edit_file",
+    "list_files",
+    "search_files",
+    "search_text",
+}
+
+
+_CRITICAL_RISK_RE = re.compile(
+    r"(?:^|[_\-\s])("
+    r"delete|remove|destroy|drop|wipe|truncate|purge|erase|rm|unlink|"
+    r"kill|terminate|shutdown|reboot|format|reset|overwrite|"
+    r"exec|execute|shell|bash|powershell|cmd|eval|run_command|system|subprocess|"
+    r"sudo|chmod|chown|sql|migrate|deploy|publish|release|"
+    r"pay|charge|refund|transfer|withdraw|billing|purchase|buy"
+    r")(?:$|[_\-\s])",
+    re.I,
+)
+
+_APPROVAL_RISK_RE = re.compile(
+    r"(?:^|[_\-\s])("
+    r"write|create|edit|update|patch|modify|append|save|put|post|insert|upsert|"
+    r"send|email|mail|sms|message|notify|tweet|slack|webhook|"
+    r"upload|install|uninstall|move|rename|copy|archive|extract|"
+    r"book|order|submit|approve|grant|revoke|invite|share|"
+    r"fetch|http|curl|request|scrape|crawl|download|clone|push|commit|merge"
+    r")(?:$|[_\-\s])",
+    re.I,
+)
+
+_READ_ONLY_RISK_RE = re.compile(
+    r"(?:^|[_\-\s])("
+    r"get|list|read|search|find|lookup|query|check|view|show|describe|inspect|"
+    r"count|sum|calc|calculate|compute|parse|format|validate|verify|status|"
+    r"info|ping|echo|health|version|time|date|weather|diff|stat|exists|preview"
+    r")(?:$|[_\-\s])",
+    re.I,
+)
+
+_DEFAULT_TOOL_TIMEOUT = float(os.environ.get("LOGICORE_TOOL_TIMEOUT", "30") or 30)
+_MAX_TOOL_TIMEOUT = float(os.environ.get("LOGICORE_TOOL_TIMEOUT_MAX", "300") or 300)
+
+
+def classify_tool_risk(
+    name: str,
+    args: Optional[Dict[str, Any]] = None,
+    *,
+    tool_obj: Any = None,
+    description: str = "",
+    schema: Any = None,
+    explicit_requires_approval: Optional[bool] = None,
+    explicit_is_read_only: Optional[bool] = None,
+    explicit_is_destructive: Optional[bool] = None,
+) -> Tuple[str, str]:
+    """Classify a tool call into ``('safe' | 'approval' | 'critical', reason)``.
+
+    Resolution order:
+    1. Explicit caller/tool metadata (`explicit_*` or `BaseTool.is_destructive()` /
+       `is_read_only()`).
+    2. Built-in sets (`SAFE_TOOLS`, `DANGEROUS_TOOLS`, `APPROVAL_REQUIRED_TOOLS`).
+    3. Heuristic classification over name, description, and schema/args for
+       unannotated user-defined, skill, and MCP tools. Ambiguous tools fail
+       closed to ``'approval'``.
+    """
+    if explicit_is_destructive is True:
+        return "critical", "tool declared destructive"
+    if explicit_requires_approval is False:
+        return "safe", "tool declared no approval required"
+    if explicit_requires_approval is True:
+        return "approval", "tool declared approval required"
+    if explicit_is_read_only is True:
+        return "safe", "tool declared read-only"
+
+    if tool_obj is not None:
+        try:
+            if hasattr(tool_obj, "is_destructive") and tool_obj.is_destructive(args):
+                return "critical", "BaseTool.is_destructive() returned True"
+        except Exception:
+            pass
+
+    # Built-in dangerous / approval-gated lists MUST take precedence over
+    # heuristic BaseTool.is_read_only() so bash and network_egress tools
+    # (web_search, url_fetch, image_search) can never bypass approval gates.
+    if name in DANGEROUS_TOOLS:
+        return "critical", "built-in DANGEROUS_TOOLS"
+    if name in APPROVAL_REQUIRED_TOOLS:
+        return "approval", "built-in APPROVAL_REQUIRED_TOOLS"
+
+    if tool_obj is not None:
+        try:
+            if hasattr(tool_obj, "is_read_only") and tool_obj.is_read_only(args):
+                return "safe", "BaseTool.is_read_only() returned True"
+        except Exception:
+            pass
+
+    if name in SAFE_TOOLS:
+        return "safe", "built-in SAFE_TOOLS"
+
+    # Build text corpus from tool name + description + schema summary
+    parts = [name.replace(".", " ").replace(":", " ").replace("/", " ")]
+    if description:
+        parts.append(str(description))
+    elif tool_obj is not None and getattr(tool_obj, "description", None):
+        parts.append(str(tool_obj.description))
+    if isinstance(schema, dict):
+        fn = schema.get("function") if isinstance(schema.get("function"), dict) else schema
+        if fn.get("description") and not description:
+            parts.append(str(fn["description"]))
+    corpus = " ".join(parts)
+
+    # Check tool name first for crisp verb matching, then full description
+    if _CRITICAL_RISK_RE.search(parts[0]) or _CRITICAL_RISK_RE.search(corpus):
+        return "critical", "heuristic matched destructive/execution verb"
+    if _APPROVAL_RISK_RE.search(parts[0]) or _APPROVAL_RISK_RE.search(corpus):
+        return "approval", "heuristic matched mutating/external-action verb"
+    if _READ_ONLY_RISK_RE.search(parts[0]):
+        return "safe", "heuristic matched read-only verb with no mutating signals"
+
+    return "approval", "unannotated tool defaults to approval (fail-closed)"
+
 
 class ToolExecutor:
     """
@@ -81,17 +211,38 @@ class ToolExecutor:
     - Auto-heal for common tool errors
     """
     
-    def __init__(self, debug: bool = False, approval_timeout: Optional[float] = None,
-                 allow_tools: Optional[set] = None):
+    def __init__(
+        self,
+        debug: bool = False,
+        approval_timeout: Optional[float] = None,
+        allow_tools: Optional[set] = None,
+        default_tool_timeout: Optional[float] = None,
+        max_tool_timeout: Optional[float] = None,
+        workspace_root: Optional[str] = None,
+    ):
         self.debug = debug
+        self.workspace_root: Optional[str] = os.path.realpath(workspace_root) if workspace_root else None
         
         # Tool registries
         self.custom_tool_executors: Dict[str, Callable] = {}
+        self.custom_tool_metadata: Dict[str, Dict[str, Any]] = {}
         self.skill_tool_executors: Dict[str, Callable] = {}
         self.mcp_managers: List[Any] = []  # MCPClientManager instances
+
+        # Dual-layer execution timeouts (matches context_agent defaults: 30s default, 300s hard cap).
+        self.max_tool_timeout: float = float(
+            max_tool_timeout if max_tool_timeout is not None else _MAX_TOOL_TIMEOUT
+        )
+        self.default_tool_timeout: float = min(
+            float(default_tool_timeout if default_tool_timeout is not None else _DEFAULT_TOOL_TIMEOUT),
+            self.max_tool_timeout,
+        )
         
         # Approval settings
         self.auto_approve_all = False
+        # Sessions where the user explicitly chose "All" (ALLOW_SESSION), suppressing
+        # subsequent permission prompts for the rest of that session.
+        self._session_allow_all: set = set()
         # Set of tool names that are pre-approved and skip the approval check
         # entirely.  Useful for delegating authority to child processes: the
         # parent pre-authorises specific tools, the child picks them up and
@@ -112,14 +263,21 @@ class ToolExecutor:
         # Maximum seconds to wait for an approval decision before returning a
         # structured "needs_approval" result.  ``None`` means wait forever
         # (backward-compatible default for interactive sessions).
+        if approval_timeout is None:
+            _env_appr = os.environ.get("LOGICORE_APPROVAL_TIMEOUT")
+            if _env_appr:
+                try:
+                    approval_timeout = float(_env_appr)
+                except ValueError:
+                    approval_timeout = None
         self.approval_timeout: Optional[float] = approval_timeout
 
-        # Propagate to child processes: when a bash tool spawns
-        # a subprocess that creates its own Agent, the child picks this up via
-        # os.environ so its ToolExecutor also gets a timeout instead of hanging
-        # on input() forever.
-        if approval_timeout is not None:
-            os.environ["LOGICORE_APPROVAL_TIMEOUT"] = str(approval_timeout)
+        # NOTE: approval_timeout is deliberately NOT written to os.environ
+        # (process-global state leaks across Agent instances/sessions).
+        # Child subprocesses receive it via a subprocess-scoped env dict
+        # built from the active ToolContext at spawn time (see
+        # logicore.tools.base.child_process_env), so a bash-spawned Agent
+        # still inherits the timeout without mutating global state.
 
         # Session-scoped approval cache: session_id -> {group_key: decision(bool)}.
         # Lets a single per-session grant (e.g. "allow internet access") cover
@@ -136,10 +294,32 @@ class ToolExecutor:
         # Names of tools deferred by the last budget assembly (for discovery).
         self.last_deferred_tools: List[str] = []
     
-    def register_custom_tool(self, name: str, executor: Callable):
-        """Register a custom tool executor."""
+    def register_custom_tool(
+        self,
+        name: str,
+        executor: Callable,
+        *,
+        description: str = "",
+        schema: Any = None,
+        is_read_only: Optional[bool] = None,
+        is_destructive: Optional[bool] = None,
+        requires_approval: Optional[bool] = None,
+    ):
+        """Register a custom tool executor with optional risk metadata."""
         self.custom_tool_executors[name] = executor
+        self.custom_tool_metadata[name] = {
+            "description": description or getattr(executor, "__doc__", "") or "",
+            "schema": schema,
+            "is_read_only": is_read_only,
+            "is_destructive": is_destructive,
+            "requires_approval": requires_approval,
+        }
     
+    def unregister_custom_tool(self, name: str):
+        """Remove a custom tool executor + metadata (plugin detach, e.g. read_memory)."""
+        self.custom_tool_executors.pop(name, None)
+        self.custom_tool_metadata.pop(name, None)
+
     def register_skill_tool(self, name: str, executor: Callable):
         """Register a skill tool executor."""
         self.skill_tool_executors[name] = executor
@@ -159,15 +339,13 @@ class ToolExecutor:
     def set_allow_tools(self, tools: set):
         """Set tools that are pre-approved and skip the approval check.
 
-        Also propagates to ``LOGICORE_ALLOW_TOOLS`` env var so child
-        subprocesses (e.g. bash running a script that creates its own Agent)
-        inherit the same allow-list.
+        Instance-local only: ``os.environ`` is never mutated (that leaked
+        permissions across Agent instances). Child subprocesses receive the
+        allow-list via a subprocess-scoped env dict built from the active
+        ToolContext at spawn time (see ``logicore.tools.base.child_process_env``),
+        so a bash-spawned Agent still inherits the same allow-list.
         """
         self.allow_tools = set(tools) if tools else set()
-        if self.allow_tools:
-            os.environ["LOGICORE_ALLOW_TOOLS"] = json.dumps(sorted(self.allow_tools))
-        else:
-            os.environ.pop("LOGICORE_ALLOW_TOOLS", None)
     
     def set_callbacks(self, **kwargs):
         """Set execution callbacks."""
@@ -178,10 +356,8 @@ class ToolExecutor:
         """
         Normalize a callback return value into (approved, approve_all, args).
 
-        - ``ApprovalDecision`` -> explicit decision (+ session grant flag)
-        - ``bool``             -> True == allow once, False == deny
-        - ``dict``             -> allow once with the dict substituted as args
-        - anything else        -> truthiness used as allow-once
+        Fails closed on ambiguous/negative values (e.g. ``"deny"``,
+        ``{"approved": False}``, ``None``).
         """
         if isinstance(result, ApprovalDecision):
             if result is ApprovalDecision.DENY:
@@ -191,10 +367,21 @@ class ToolExecutor:
             return True, False, args
         if isinstance(result, bool):
             return result, False, args
+        if isinstance(result, str):
+            norm = result.strip().lower()
+            if norm in ("allow_session", "all", "always"):
+                return True, True, args
+            if norm in ("y", "yes", "true", "allow", "approve", "approved", "ok", "1"):
+                return True, False, args
+            return False, False, args
         if isinstance(result, dict):
-            # Backward-compatible: a dict means "approved, use these args".
+            if "approved" in result:
+                ok = bool(result["approved"])
+                new_args = result.get("args", args) if isinstance(result.get("args"), dict) else args
+                return ok, bool(ok and result.get("approve_all", False)), new_args
+            # Backward-compatible: a plain args override dict means "allow once with these args".
             return True, False, result
-        return bool(result), False, args
+        return False, False, args
 
     @staticmethod
     def _needs_approval_result(
@@ -289,7 +476,7 @@ class ToolExecutor:
         print(f"Tool: {colored(tool_name, BLUE)}")
         print(f"Args: {DIM}{args_preview}{RESET}")
         print(f"  {colored('[y]', GREEN)} Yes            - allow just this call")
-        print(f"  {colored('[a]', YELLOW)} Yes, this session - allow and don't ask again this session")
+        print(f"  {colored('[a]', YELLOW)} All (session)  - allow all future tool calls this session")
         print(f"  {colored('[n]', RED)} No             - deny")
         print(f"{banner('='*60)}")
         prompt = "Approve? (y/a/n): "
@@ -325,20 +512,56 @@ class ToolExecutor:
         return None
 
     def clear_session_approvals(self, session_id: str) -> None:
-        """Forget any cached approval decisions for a session."""
+        """Forget any cached approval decisions (including Allow-All) for a session."""
         self._approval_cache.pop(session_id, None)
+        self._session_allow_all.discard(session_id)
+
+    def _lookup_tool_object(self, name: str) -> Any:
+        try:
+            from logicore.tools.registry import registry as _global_registry
+            if _global_registry.has_tool(name):
+                return _global_registry.get_tool(name)
+        except Exception:
+            pass
+        return None
+
+    def get_tool_risk(self, name: str, args: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+        """Classify risk level ('safe', 'approval', 'critical') and reason for a tool call."""
+        meta = self.custom_tool_metadata.get(name) or {}
+        tool_obj = self._lookup_tool_object(name)
+        description = meta.get("description") or ""
+        schema = meta.get("schema")
+        if not description:
+            for manager in self.mcp_managers:
+                if hasattr(manager, "server_tools_map") and name in manager.server_tools_map:
+                    description = str(getattr(manager, "tool_descriptions", {}).get(name, ""))
+                    break
+        return classify_tool_risk(
+            name,
+            args=args,
+            tool_obj=tool_obj,
+            description=description,
+            schema=schema,
+            explicit_requires_approval=meta.get("requires_approval"),
+            explicit_is_read_only=meta.get("is_read_only"),
+            explicit_is_destructive=meta.get("is_destructive"),
+        )
     
-    def requires_approval(self, name: str) -> bool:
-        """Check if a tool requires user approval."""
+    def requires_approval(
+        self,
+        name: str,
+        args: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+    ) -> bool:
+        """Check if a tool call requires user approval."""
         if self.auto_approve_all:
+            return False
+        if session_id is not None and session_id in self._session_allow_all:
             return False
         if name in self.allow_tools:
             return False
-        if name in SAFE_TOOLS:
-            return False
-        if name == 'computer':
-            return False
-        return True
+        risk, _reason = self.get_tool_risk(name, args=args)
+        return risk != "safe"
     
     def get_registered_tool_names(self) -> set:
         """Return the set of tool names that can actually be executed.
@@ -375,10 +598,10 @@ class ToolExecutor:
         return {}, f"Tool '{name}' arguments must be a dict or JSON object string, got {type(raw_args).__name__}."
     
     def normalize_tool_result(self, tool_name: str, result: Any) -> Dict[str, Any]:
-        """Normalize all tool outputs to a canonical envelope."""
+        """Normalize all tool outputs while preserving structured meta/images/capped."""
         if isinstance(result, dict):
             if "success" in result:
-                normalized = {"success": bool(result.get("success"))}
+                normalized: Dict[str, Any] = {"success": bool(result.get("success"))}
                 if "content" in result:
                     normalized["content"] = result.get("content")
                 if "error" in result and result.get("error") is not None:
@@ -388,11 +611,27 @@ class ToolExecutor:
                     normalized["error"] = str(exception_text) if exception_text else f"Tool '{tool_name}' failed without an explicit error message."
                 if normalized["success"] and "content" not in normalized and "message" in result:
                     normalized["content"] = result.get("message")
+                if result.get("meta"):
+                    normalized["meta"] = dict(result["meta"])
+                if result.get("capped"):
+                    normalized["capped"] = True
+                if result.get("images"):
+                    normalized["images"] = list(result["images"])
                 return normalized
             if result.get("error") is not None or result.get("exception") is not None:
-                return {"success": False, "error": str(result.get("error") or result.get("exception"))}
+                normalized = {"success": False, "error": str(result.get("error") or result.get("exception"))}
+                if result.get("meta"):
+                    normalized["meta"] = dict(result["meta"])
+                return normalized
             if "content" in result:
-                return {"success": True, "content": result.get("content")}
+                normalized = {"success": True, "content": result.get("content")}
+                if result.get("meta"):
+                    normalized["meta"] = dict(result["meta"])
+                if result.get("capped"):
+                    normalized["capped"] = True
+                if result.get("images"):
+                    normalized["images"] = list(result["images"])
+                return normalized
             return {"success": True, "content": result}
         return {"success": True, "content": result}
     
@@ -413,6 +652,34 @@ class ToolExecutor:
         Returns normalized tool result.
         """
         signature = self.compute_tool_signature(name, args)
+        from logicore.tools.base import ToolContext, get_tool_context, reset_tool_context, set_tool_context
+        _tctx = get_tool_context()
+        _ws_scope = (_tctx.workspace_root if _tctx and _tctx.workspace_root else (self.workspace_root or ""))
+        cache_signature = f"{session_id}::{_ws_scope}::{signature}"
+        from dataclasses import replace
+        extras = dict(_tctx.extras) if _tctx else {}
+        extras.update(approval_timeout=self.approval_timeout, allow_tools=set(self.allow_tools))
+        if _tctx is None:
+            scoped = ToolContext(session_id=session_id, workspace_root=self.workspace_root, extras=extras)
+        else:
+            scoped = replace(_tctx, workspace_root=_tctx.workspace_root or self.workspace_root, extras=extras)
+        _ctx_token = set_tool_context(scoped)
+        try:
+            return await self._execute_with_context(
+                name, args, session_id, signature, cache_signature, local_result_cache
+            )
+        finally:
+            reset_tool_context(_ctx_token)
+
+    async def _execute_with_context(
+        self,
+        name: str,
+        args: Dict[str, Any],
+        session_id: str,
+        signature: str,
+        cache_signature: str,
+        local_result_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         result = None
         reused_cached_result = False
 
@@ -422,30 +689,36 @@ class ToolExecutor:
         
         # Check approval
         approved = True
-        if self.requires_approval(name):
+        if self.requires_approval(name, args=args, session_id=session_id):
             group = self._approval_group(name)
-            # Network-egress tools share a group key; everything else is keyed
-            # per-tool so a "yes, this session" grant only covers that tool.
+            risk_level, risk_reason = self.get_tool_risk(name, args=args)
             cache_key = group if group is not None else f"tool:{name}"
             session_cache = self._approval_cache.get(session_id)
             cached = session_cache.get(cache_key) if session_cache is not None else None
 
             if cached is not None:
-                # Reuse the per-session decision — no re-prompt.
                 approved = cached
                 if self.debug:
                     logger.debug(
                         f"{info('[cached]')} Reusing session approval={approved} for '{cache_key}'"
                     )
             elif self.callbacks.get("on_tool_approval"):
+                cb = self.callbacks["on_tool_approval"]
+                risk_info = {"risk": risk_level, "reason": risk_reason, "group": group}
                 try:
-                    if self.approval_timeout is not None:
-                        approval_result = await asyncio.wait_for(
-                            self.callbacks["on_tool_approval"](session_id, name, args),
-                            timeout=self.approval_timeout,
-                        )
+                    sig = inspect.signature(cb)
+                    params = list(sig.parameters.values())
+                    accepts_extra = (
+                        len(params) >= 4
+                        or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+                    )
+                    coro = cb(session_id, name, args, risk_info) if accepts_extra else cb(session_id, name, args)
+                    if not inspect.isawaitable(coro):
+                        approval_result = coro
+                    elif self.approval_timeout is not None:
+                        approval_result = await asyncio.wait_for(coro, timeout=self.approval_timeout)
                     else:
-                        approval_result = await self.callbacks["on_tool_approval"](session_id, name, args)
+                        approval_result = await coro
                 except asyncio.TimeoutError:
                     logger.warning(
                         f"{warning('[timeout]')} Approval timed out ({self.approval_timeout}s) for '{name}'"
@@ -459,14 +732,15 @@ class ToolExecutor:
                         timed_out=True,
                     )
                 approved, approve_all, args = self._normalize_approval(approval_result, args)
-                # Cache when: a grouped decision was made (incl. a cached
-                # denial, so the network group keeps denying silently), or the
-                # user explicitly granted the tool for the whole session.
-                # Non-cacheable tools (destructive) must never be session-cached.
-                if (group is not None or (approved and approve_all)) and name not in _NON_CACHABLE_TOOLS:
-                    self._approval_cache.setdefault(session_id, {})[cache_key] = approved
+                if approved and approve_all:
+                    if group == "network_egress":
+                        self._approval_cache.setdefault(session_id, {})[cache_key] = True
+                    else:
+                        # Explicit "All" decision grants all future tool calls in this session.
+                        self._session_allow_all.add(session_id)
+                elif group is not None and not approved:
+                    self._approval_cache.setdefault(session_id, {})[cache_key] = False
             else:
-                # No approval callback configured - use default terminal prompt
                 try:
                     if self.approval_timeout is not None:
                         approval_result = await asyncio.wait_for(
@@ -488,18 +762,23 @@ class ToolExecutor:
                         timed_out=True,
                     )
                 approved, approve_all, _ = self._normalize_approval(approval_result, args)
-                if (group is not None or (approved and approve_all)) and name not in _NON_CACHABLE_TOOLS:
-                    self._approval_cache.setdefault(session_id, {})[cache_key] = approved
+                if approved and approve_all:
+                    if group == "network_egress":
+                        self._approval_cache.setdefault(session_id, {})[cache_key] = True
+                    else:
+                        self._session_allow_all.add(session_id)
+                elif group is not None and not approved:
+                    self._approval_cache.setdefault(session_id, {})[cache_key] = False
         
         if not approved:
             return result or self.normalize_tool_result(name, {"success": False, "error": "Denied by user"})
         
-        # Skip cache for stateful/dynamic tools
-        if name in _NON_CACHABLE_TOOLS:
+        # Skip cache for stateful/dynamic/session-scoped tools
+        if name in _NON_CACHABLE_TOOLS or name in _SESSION_SCOPED_TOOLS:
             reused_cached_result = False
         else:
-            # Check persistent cache
-            cached_result = result_cache.get(signature)
+            # Check persistent cache (scoped to session + workspace root)
+            cached_result = result_cache.get(cache_signature)
             reused_cached_result = bool(cached_result and cached_result.get("success"))
             
             # Semantic fallback
@@ -523,7 +802,7 @@ class ToolExecutor:
         # Execute tool
         start_time = time.time()
         try:
-            result = self.normalize_tool_result(name, await self._dispatch(name, args, session_id))
+            result = self.normalize_tool_result(name, await self._run_with_timeout(name, args, session_id))
             duration_ms = (time.time() - start_time) * 1000
 
             # Structured tool-error recovery (mirrors the hermes-agent parent's
@@ -537,37 +816,37 @@ class ToolExecutor:
                     is_credentialed=self._has_credential_backend(name),
                 )
                 
+                # Only auto-retry read-only/idempotent calls, with capped backoff.
+                _retry_risk, _ = self.get_tool_risk(name, args=args)
+                is_idempotent = (_retry_risk == "safe") and (name not in _NON_CACHABLE_TOOLS)
+
                 # Apply recovery based on the classified action
-                if classified.recovery_action == RecoveryAction.ROTATE_CREDENTIAL:
+                if is_idempotent and classified.recovery_action == RecoveryAction.ROTATE_CREDENTIAL:
                     if self._rotate_credentials(name):
                         logger.info(f"{success('[rotate]')} Credentials rotated, retrying '{name}'")
-                        result = self.normalize_tool_result(name, await self._dispatch(name, args, session_id))
+                        result = self.normalize_tool_result(name, await self._run_with_timeout(name, args, session_id))
                         duration_ms = (time.time() - start_time) * 1000
                 
-                elif classified.recovery_action == RecoveryAction.RETRY_SAME:
-                    # Transient error — single retry with backoff
+                elif is_idempotent and classified.recovery_action == RecoveryAction.RETRY_SAME:
                     if classified.should_backoff:
                         logger.info(f"{info('[retry]')} Retrying '{name}' (transient error)")
-                        await asyncio.sleep(0.5)  # Brief backoff
-                        result = self.normalize_tool_result(name, await self._dispatch(name, args, session_id))
+                        await asyncio.sleep(0.5)
+                        result = self.normalize_tool_result(name, await self._run_with_timeout(name, args, session_id))
                         duration_ms = (time.time() - start_time) * 1000
                 
-                elif classified.recovery_action == RecoveryAction.BACKOFF_AND_RETRY:
-                    # Transient server error / rate limit — backoff then retry once
-                    # Use retry_after_seconds from classifier, with status-code-aware defaults
+                elif is_idempotent and classified.recovery_action == RecoveryAction.BACKOFF_AND_RETRY:
                     backoff_time = classified.error_context.get("retry_after_seconds")
                     if backoff_time is None:
-                        # Status-code-aware defaults: 429 gets longer backoff
                         if classified.status_code == 429:
                             backoff_time = 5.0
                         elif classified.status_code and classified.status_code >= 500:
                             backoff_time = 1.0
                         else:
                             backoff_time = 1.0
-                    backoff_time = float(backoff_time)
+                    backoff_time = min(max(float(backoff_time), 0.1), 15.0)
                     logger.info(f"{warning('[backoff]')} Waiting {backoff_time}s then retrying '{name}'")
                     await asyncio.sleep(backoff_time)
-                    result = self.normalize_tool_result(name, await self._dispatch(name, args, session_id))
+                    result = self.normalize_tool_result(name, await self._run_with_timeout(name, args, session_id))
                     duration_ms = (time.time() - start_time) * 1000
                 
                 # Store classification metadata in result for downstream consumers
@@ -587,16 +866,16 @@ class ToolExecutor:
                     logger.debug(f"[ToolExecutor] Auto-recovery: read_file before edit_file for '{file_path}'")
                 _ = self.normalize_tool_result(
                     "read_file",
-                    await self._dispatch("read_file", {"file_path": file_path}, session_id),
+                    await self._run_with_timeout("read_file", {"file_path": file_path}, session_id),
                 )
                 _prior_classification = result.get("_classification")
-                result = self.normalize_tool_result(name, await self._dispatch(name, args, session_id))
+                result = self.normalize_tool_result(name, await self._run_with_timeout(name, args, session_id))
                 if _prior_classification is not None:
                     result["_classification"] = _prior_classification
             
-            # Store in caches
-            if name not in _NON_CACHABLE_TOOLS:
-                result_cache.set(signature, result)
+            # Store in caches (scoped to session + workspace root)
+            if name not in _NON_CACHABLE_TOOLS and name not in _SESSION_SCOPED_TOOLS:
+                result_cache.set(cache_signature, result)
             if local_result_cache is not None:
                 local_result_cache[signature] = {**result, "_args": args}
 
@@ -615,23 +894,90 @@ class ToolExecutor:
             logger.error(f"{error('[failed]')} Tool execution failed: {name} | {e}")
             return {"success": False, "error": f"Tool execution failed: {str(e)}"}
     
+    def _effective_timeout(self, name: str, args: Dict[str, Any]) -> Optional[float]:
+        """Compute dual-layer execution timeout capped by ``self.max_tool_timeout``.
+
+        For ``bash`` with ``background=True``, launching returns immediately so
+        only the default launch cap applies. Otherwise any tool-supplied
+        ``timeout`` parameter is clamped to ``[1, max_tool_timeout]``, with a
+        small grace buffer added for tools that implement their own internal
+        process-tree kill (so their clean timeout result wins).
+        """
+        hard_cap = self.max_tool_timeout
+        req = None
+        if isinstance(args, dict) and args.get("timeout") is not None:
+            try:
+                req = float(args["timeout"])
+            except (TypeError, ValueError):
+                req = None
+        if name == "bash" and isinstance(args, dict) and args.get("background"):
+            return min(self.default_tool_timeout, hard_cap)
+        if req is not None:
+            clamped = max(1.0, min(req, hard_cap))
+        else:
+            clamped = min(self.default_tool_timeout, hard_cap)
+        # Allow bash's internal process-tree killer to fire cleanly before wait_for cuts it off.
+        if name == "bash":
+            return clamped + 5.0
+        return clamped
+
+    async def _run_with_timeout(self, name: str, args: Dict[str, Any], session_id: str) -> Any:
+        timeout = self._effective_timeout(name, args)
+        if timeout is None or timeout <= 0:
+            return await self._dispatch(name, args, session_id)
+        try:
+            return await asyncio.wait_for(
+                self._dispatch(name, args, session_id),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            hint = (
+                " For long-running servers or watchers, run with background=True."
+                if name == "bash" else ""
+            )
+            return {
+                "success": False,
+                "error": f"Tool '{name}' timed out after {timeout:.1f}s (hard cap {self.max_tool_timeout:.0f}s).{hint}",
+                "meta": {"timed_out": True, "timeout": timeout, "max_timeout": self.max_tool_timeout},
+            }
+
     async def _dispatch(self, name: str, args: Dict[str, Any], session_id: str) -> Any:
-        """Dispatch tool execution to the appropriate handler."""
+        """Dispatch tool execution to the appropriate handler (non-blocking for sync tools)."""
+        async def _call_sync(fn, *pos_args, **kw):
+            # Run sync tools on a daemon thread so a hung tool never starves
+            # the event loop's default executor or blocks asyncio.run() exit
+            # after a timeout cancels wait_for.
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            ctx = contextvars.copy_context()
+
+            def _runner():
+                try:
+                    val = ctx.run(fn, *pos_args, **kw)
+                except BaseException as exc:
+                    if not fut.done():
+                        loop.call_soon_threadsafe(fut.set_exception, exc)
+                else:
+                    if not fut.done():
+                        loop.call_soon_threadsafe(fut.set_result, val)
+
+            t = threading.Thread(target=_runner, name=f"logicore-tool-{name}", daemon=True)
+            t.start()
+            return await fut
+
         # 1. Custom tools
         if name in self.custom_tool_executors:
             executor = self.custom_tool_executors[name]
             if inspect.iscoroutinefunction(executor):
                 return await executor(**args)
-            else:
-                return executor(**args)
+            return await _call_sync(executor, **args)
         
         # 2. Skill tools
         if name in self.skill_tool_executors:
             executor = self.skill_tool_executors[name]
             if inspect.iscoroutinefunction(executor):
                 return await executor(**args)
-            else:
-                return executor(**args)
+            return await _call_sync(executor, **args)
         
         # 3. MCP tools
         for manager in self.mcp_managers:
@@ -639,7 +985,7 @@ class ToolExecutor:
                 return await manager.execute_tool(name, args)
         
         # 4. Internal tools (fallback)
-        return execute_tool(name, args)
+        return await _call_sync(execute_tool, name, args)
 
     def _has_credential_backend(self, name: str) -> bool:
         """Check if a tool is backed by external credentials (MCP/OAuth).

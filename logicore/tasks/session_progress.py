@@ -68,9 +68,7 @@ class SessionProgressWriter:
         self._activities: List[Dict[str, Any]] = []
         self._start_time = datetime.now()
         
-        # Ensure directory exists
-        if auto_write:
-            self._session_dir.mkdir(parents=True, exist_ok=True)
+        # Session dir is created lazily on first write (avoids empty dirs)
     
     def write_plan(self, tasks: List[Task]) -> str:
         """
@@ -261,6 +259,7 @@ class SessionProgressWriter:
         content = "\n".join(lines)
         
         if self.auto_write:
+            self._session_dir.mkdir(parents=True, exist_ok=True)
             self._plan_path.write_text(content, encoding="utf-8")
         
         return str(self._plan_path)
@@ -430,6 +429,7 @@ class SessionProgressWriter:
         content = "\n".join(lines)
         
         if self.auto_write:
+            self._session_dir.mkdir(parents=True, exist_ok=True)
             self._progress_path.write_text(content, encoding="utf-8")
         
         return str(self._progress_path)

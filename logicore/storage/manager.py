@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import logging
 
-from .config import StorageConfig
+from .config import SnapshotConfig, StorageConfig
 from .db.base import DatabaseBackend
 from .snapshot.base import SnapshotBackend
 from .snapshot.worker import SnapshotWorker
@@ -51,21 +51,118 @@ class StorageManager:
 
     def __init__(
         self,
-        config: StorageConfig,
+        config: Optional[StorageConfig] = None,
         db: Optional[DatabaseBackend] = None,
         snapshot: Optional[SnapshotBackend] = None,
         media: Optional[MediaBackend] = None,
         enable_snapshot_sync: bool = True,
+        *,
+        _explicit_backends_only: bool = False,
     ):
-        self.config = config
+        # Plug-in contract: any supplied backend must be a real subclass of
+        # the abstract interfaces (duck-typing is rejected with a clear error
+        # so wiring mistakes surface immediately instead of at first save).
+        if db is not None and not isinstance(db, DatabaseBackend):
+            raise TypeError(
+                f"db must be a DatabaseBackend subclass instance, got {type(db).__name__!r}. "
+                "Subclass logicore.storage.DatabaseBackend (only the 9 core methods "
+                "are abstract) or use the built-in SqliteBackend."
+            )
+        if media is not None and not isinstance(media, MediaBackend):
+            raise TypeError(
+                f"media must be a MediaBackend subclass instance, got {type(media).__name__!r}. "
+                "Subclass logicore.storage.MediaBackend (only put/get/delete/exists "
+                "are abstract) or use the built-in LocalMediaBackend."
+            )
+        if snapshot is not None and not isinstance(snapshot, SnapshotBackend):
+            raise TypeError(
+                f"snapshot must be a SnapshotBackend subclass instance, got {type(snapshot).__name__!r}."
+            )
+        self.config = config or StorageConfig()
         self._db = db
         self._snapshot = snapshot
         self._media = media
-        self._snapshot_enabled = config.snapshot.enabled and enable_snapshot_sync
+        self._explicit_backends_only = _explicit_backends_only
+        self._snapshot_enabled = (
+            (snapshot is not None and enable_snapshot_sync)
+            if _explicit_backends_only
+            else (self.config.snapshot.enabled and enable_snapshot_sync)
+        )
         self._commit_callbacks: List[Callable[[str], None]] = []
         self._worker: Optional[SnapshotWorker] = None
         self._worker_started = False
         self._is_initialized = False
+
+    @classmethod
+    def from_backends(
+        cls,
+        *,
+        db: Optional[DatabaseBackend] = None,
+        media: Optional[MediaBackend] = None,
+        snapshot: Optional[SnapshotBackend] = None,
+        auto_initialize: bool = True,
+    ) -> "StorageManager":
+        """Compose only the explicitly supplied backend classes.
+
+        Unlike ``StorageManager(StorageConfig())``, this never creates unused
+        local folders or auto-instantiates tiers you did not pass.
+        """
+        if db is None and media is None and snapshot is None:
+            raise ValueError("Provide at least one of db=, media=, or snapshot=.")
+        cfg = StorageConfig(snapshot=SnapshotConfig(enabled=snapshot is not None))
+        mgr = cls(
+            config=cfg,
+            db=db,
+            snapshot=snapshot,
+            media=media,
+            enable_snapshot_sync=snapshot is not None,
+            _explicit_backends_only=True,
+        )
+        if auto_initialize:
+            mgr.initialize()
+        return mgr
+
+    @property
+    def has_db(self) -> bool:
+        return self._db is not None
+
+    @property
+    def has_media(self) -> bool:
+        return self._media is not None
+
+    @property
+    def has_snapshot(self) -> bool:
+        return self._snapshot is not None
+
+    @property
+    def db(self) -> Optional[DatabaseBackend]:
+        return self._db
+
+    @property
+    def media(self) -> Optional[MediaBackend]:
+        return self._media
+
+    @property
+    def snapshot(self) -> Optional[SnapshotBackend]:
+        return self._snapshot
+
+    def attach_to(self, agent: Any) -> "StorageManager":
+        """Attach this storage manager to an ``Agent`` (or variant)."""
+        if not self._is_initialized:
+            self.initialize()
+        if hasattr(agent, "attach_storage"):
+            agent.attach_storage(self)
+        else:
+            agent._storage = self
+        return self
+
+    def __enter__(self) -> "StorageManager":
+        if not self._is_initialized:
+            self.initialize()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     @property
     def initialized(self) -> bool:
@@ -81,49 +178,34 @@ class StorageManager:
             self._db.reload_schema()
 
     def initialize(self) -> None:
-        """Initialize all backends and start the snapshot worker."""
-        self.config.ensure_directories()
+        """Initialize configured backends without touching unused tiers."""
+        if not self._explicit_backends_only:
+            self.config.ensure_directories(
+                include_db=self._db is None,
+                include_snapshot=self._snapshot is None and self._snapshot_enabled,
+                include_media=self._media is None,
+            )
 
-        # Auto-detect database backend from URL
-        if self._db is None:
-            if self.config.database.is_postgresql:
-                from .db.postgres import PostgresBackend
-                self._db = PostgresBackend(
-                    url=self.config.database.url,
-                    password=self.config.database.password,
-                    pool_size=self.config.database.pool_size,
-                )
-            else:
+            # Built-in database backend: SQLite only. External/cloud databases
+            # are supplied explicitly as DatabaseBackend subclasses.
+            if self._db is None:
                 from .db.sqlite import SqliteBackend
                 self._db = SqliteBackend(self.config.database.sqlite_path)
 
-        # Auto-detect snapshot backend
-        if self._snapshot is None and self._snapshot_enabled:
-            from .snapshot.filesystem import FilesystemSnapshotBackend
-            self._snapshot = FilesystemSnapshotBackend(self.config.snapshot.root_path)
+            # Auto-detect snapshot backend (only when enabled)
+            if self._snapshot is None and self._snapshot_enabled:
+                from .snapshot.filesystem import FilesystemSnapshotBackend
+                self._snapshot = FilesystemSnapshotBackend(self.config.snapshot.root_path)
 
-        # Auto-detect media backend from root path
-        if self._media is None:
-            media_root = self.config.media.root
-            if media_root.startswith("s3://"):
-                from .media.s3 import S3MediaBackend
-                parts = media_root.replace("s3://", "").split("/", 1)
-                bucket = parts[0]
-                prefix = parts[1] if len(parts) > 1 else ""
-                self._media = S3MediaBackend(
-                    bucket=bucket,
-                    prefix=prefix,
-                    region=self.config.media.region or "us-east-1",
-                    endpoint_url=self.config.media.endpoint_url,
-                    aws_access_key_id=self.config.media.aws_access_key_id,
-                    aws_secret_access_key=self.config.media.aws_secret_access_key,
-                )
-            else:
+            # Built-in media backend: local filesystem only. External/cloud
+            # media stores are supplied explicitly as MediaBackend subclasses.
+            if self._media is None:
                 from .media.local import LocalMediaBackend
                 self._media = LocalMediaBackend(self.config.media.root_path)
 
-        self._db.initialize()
-        self._db.reload_schema()
+        if self._db:
+            self._db.initialize()
+            self._db.reload_schema()
 
         if self._snapshot:
             self._snapshot.initialize()
@@ -132,17 +214,14 @@ class StorageManager:
             self._media.initialize()
 
         # Snapshot worker is lazy — only starts when first needed.
-        # This avoids spinning up a background thread for agents that
-        # don't use memory/snapshot features.
         self._worker_started = False
-
         self._is_initialized = True
 
     def _ensure_worker(self) -> None:
         """Start the snapshot worker on first use (lazy init)."""
         if self._worker_started:
             return
-        if not self._snapshot or not self._snapshot_enabled:
+        if not self._snapshot or not self._snapshot_enabled or not self._db:
             return
         self._worker = SnapshotWorker(self._db, self._snapshot)
         self._worker.start()
@@ -170,6 +249,13 @@ class StorageManager:
         if self._db:
             try:
                 self._db.close()
+            except Exception:
+                pass
+        # Media backends (incl. custom/cloud subclasses) release clients/pools
+        # through the same optional close() hook. Built-in local is a no-op.
+        if self._media:
+            try:
+                self._media.close()
             except Exception:
                 pass
         self._is_initialized = False
@@ -357,6 +443,38 @@ class StorageManager:
         if self._worker:
             self._worker.enqueue(session_id)
 
+    def upsert_telemetry(
+        self,
+        session_id: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        tool_calls: int = 0,
+        api_calls: int = 0,
+        estimated_cost_usd: float = 0,
+        cost_status: str = "unknown",
+    ) -> None:
+        """Replace stored telemetry counters with authoritative per-session totals."""
+        if not self._db:
+            return
+        self._db.upsert_telemetry(
+            session_id,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            reasoning_tokens=reasoning_tokens,
+            tool_calls=tool_calls,
+            api_calls=api_calls,
+            estimated_cost_usd=estimated_cost_usd,
+            cost_status=cost_status,
+        )
+        self._ensure_worker()
+        if self._worker:
+            self._worker.enqueue(session_id)
+
     def load_telemetry(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Load telemetry data for a session."""
         if not self._db:
@@ -370,19 +488,21 @@ class StorageManager:
         if not raw:
             return {"session_id": session_id, "total_tokens": 0}
 
-        total_input = raw["input_tokens"] + raw["cache_read_tokens"] + raw["cache_write_tokens"]
-        total_output = raw["output_tokens"] + raw["reasoning_tokens"]
+        # .get(..., 0) throughout: minimal custom backends may only store a
+        # subset of counters and must not raise KeyError here.
+        total_input = raw.get("input_tokens", 0) + raw.get("cache_read_tokens", 0) + raw.get("cache_write_tokens", 0)
+        total_output = raw.get("output_tokens", 0) + raw.get("reasoning_tokens", 0)
         total_tokens = total_input + total_output
 
         return {
             "session_id": session_id,
-            "input_tokens": raw["input_tokens"],
-            "output_tokens": raw["output_tokens"],
-            "cache_read_tokens": raw["cache_read_tokens"],
-            "cache_write_tokens": raw["cache_write_tokens"],
-            "reasoning_tokens": raw["reasoning_tokens"],
-            "tool_calls": raw["tool_calls"],
-            "api_calls": raw["api_calls"],
+            "input_tokens": raw.get("input_tokens", 0),
+            "output_tokens": raw.get("output_tokens", 0),
+            "cache_read_tokens": raw.get("cache_read_tokens", 0),
+            "cache_write_tokens": raw.get("cache_write_tokens", 0),
+            "reasoning_tokens": raw.get("reasoning_tokens", 0),
+            "tool_calls": raw.get("tool_calls", 0),
+            "api_calls": raw.get("api_calls", 0),
             "estimated_cost_usd": raw.get("estimated_cost_usd", 0),
             "cost_status": raw.get("cost_status", "unknown"),
             "total_input": total_input,
@@ -402,8 +522,7 @@ class StorageManager:
         messages = self._db.load_messages(session_id) or []
         telemetry = self._db.load_telemetry(session_id) or {}
 
-        sessions = self._db.list_sessions(limit=10000)
-        meta = next((s for s in sessions if s["session_id"] == session_id), {})
+        meta = self._db.get_session(session_id) or {}
 
         manifest = SessionManifest(
             session_id=session_id,
@@ -475,7 +594,8 @@ class StorageManager:
         try:
             logger.debug(f"[TX] save_attachment request sent | session={session_id} | file={file_id} | size={len(data)} bytes")
             info = self._media.put(session_id, file_id, data, mime)
-            self._db.update_session(session_id, has_attachments=True)
+            if self._db and self._db.session_exists(session_id):
+                self._db.update_session(session_id, has_attachments=True)
             logger.debug(f"[TX] save_attachment success | session={session_id} | path={info.path} | sha256={info.sha256[:8]}...")
             return info
         except Exception as e:

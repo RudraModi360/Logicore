@@ -99,6 +99,16 @@ class MCPAgent(Agent):
         tool_preset: str = None,
         storage=None,
         model_config: Optional[Dict[str, Any]] = None,
+        context_policy: Optional[Dict[str, Any]] = None,
+        context_profile: Optional[str] = None,
+        context_services: Optional[Dict[str, Any]] = None,
+        context_mode: Optional[str] = None,
+        vision: str = "auto",
+        vision_model: Optional[Union[LLMProvider, str]] = None,
+        reasoning_level: str = "medium",
+        save_transcripts: bool = False,
+        custom_instructions: str = "",
+        skill_roots: Optional[List[str]] = None,
     ):
         """
         Initialize MCPAgent.
@@ -138,12 +148,22 @@ class MCPAgent(Agent):
                 debug=debug,
                 telemetry=telemetry,
                 max_iterations=max_iterations,
-                tools=tools or [],
+                tools=tools,
                 tool_preset=tool_preset,
                 skills=effective_skills,
                 workspace_root=workspace_root,
                 storage=storage,
                 model_config=model_config,
+                context_policy=context_policy,
+                context_profile=context_profile,
+                context_services=context_services,
+                context_mode=context_mode,
+                vision=vision,
+                vision_model=vision_model,
+                reasoning_level=reasoning_level,
+                save_transcripts=save_transcripts,
+                custom_instructions=custom_instructions,
+                skill_roots=skill_roots,
             )
         else:
             # Default: load all tools
@@ -162,6 +182,16 @@ class MCPAgent(Agent):
                 workspace_root=workspace_root,
                 storage=storage,
                 model_config=model_config,
+                context_policy=context_policy,
+                context_profile=context_profile,
+                context_services=context_services,
+                context_mode=context_mode,
+                vision=vision,
+                vision_model=vision_model,
+                reasoning_level=reasoning_level,
+                save_transcripts=save_transcripts,
+                custom_instructions=custom_instructions,
+                skill_roots=skill_roots,
             )
         
         # MCP-specific configuration
@@ -550,18 +580,18 @@ class MCPAgent(Agent):
                         logger.debug(f"[MCPAgent] [+] Custom tool '{name}' added to registry (preloaded)")
     
     def create_session(
-        self, 
+        self,
         session_id: str = None,
         system_prompt: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
-        tags: Optional[Dict[str, Any]] = None
-    ) -> AgentSession:
+        tags: Optional[Dict[str, Any]] = None,
+    ) -> str:
         """
         Create a new client session with isolated context.
-        Wrapper around Agent's get_session with callback support.
 
-        Signature mirrors Agent.create_session (accepts `tags`) so that
-        base Agent.chat(... session_tags=...) works.
+        Returns the string ``session_id`` matching ``Agent.create_session()``
+        so ``Agent.chat(new_session=True)`` and ``stream_run(new_session=True)``
+        work consistently.
         """
         if session_id is None:
             import uuid
@@ -588,7 +618,7 @@ class MCPAgent(Agent):
         if self.debug:
             logger.debug(f"[MCPAgent] [OK] Created session: {session_id}")
 
-        return session
+        return session_id
     
     def destroy_session(self, session_id: str) -> bool:
         """Destroy a session and clean up resources."""
@@ -692,9 +722,6 @@ class MCPAgent(Agent):
         user_input: str, 
         session_id: str = None,
         create_if_missing: bool = True,
-        stream: bool = False,
-        streaming_funct: Optional[Callable[[str], None]] = None,
-        generate_walkthrough: bool = True,
         **kwargs
     ) -> Optional[str]:
         """
@@ -707,8 +734,6 @@ class MCPAgent(Agent):
             user_input: The user's message
             session_id: The session identifier (reuses the "default" session if None)
             create_if_missing: Whether to create the session if it doesn't exist
-            stream: Whether to stream the response
-            streaming_funct: Callback for streaming tokens
             **kwargs: Additional arguments passed to parent chat()
         
         Returns:
@@ -724,9 +749,8 @@ class MCPAgent(Agent):
 
         # Create session if missing
         if session_id not in self.sessions and create_if_missing:
-            session = self.create_session(session_id)
-            # create_session returns the AgentSession; adopt its generated id
-            session_id = getattr(session, "session_id", session_id)
+            created_id = self.create_session(session_id)
+            session_id = created_id if isinstance(created_id, str) else getattr(created_id, "session_id", session_id)
             if session_id is None:
                 session_id = "default"
 
@@ -737,9 +761,6 @@ class MCPAgent(Agent):
         response = await super().chat(
             user_input,
             session_id=session_id,
-            stream=stream,
-            streaming_funct=streaming_funct,
-            generate_walkthrough=generate_walkthrough,
             **kwargs
         )
         

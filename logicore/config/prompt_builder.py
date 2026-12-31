@@ -181,18 +181,17 @@ def get_tool_guidance_section(enabled_tools: List[str]) -> str:
         guidance_parts.append("")
     
     # File tools
-    file_tools = ["read_file", "file_edit", "file_write", "list_files", "search_files"]
+    file_tools = ["read_file", "edit_file", "write_file", "write_file_chunked", "list_files", "search_files"]
     if any(tool in enabled_tools for tool in file_tools):
         guidance_parts.append("### File Operations")
         if "read_file" in enabled_tools:
-            guidance_parts.append("- Always read files before editing them")
-            guidance_parts.append("- Use `read_file` to understand current state")
-        if "file_edit" in enabled_tools:
-            guidance_parts.append("- Use `file_edit` for targeted changes (preferred)")
-            guidance_parts.append("- Read the file first to understand the context")
-        if "file_write" in enabled_tools:
-            guidance_parts.append("- Use `file_write` for creating new files or complete rewrites")
-            guidance_parts.append("- File writes are irreversible - confirm with user if unsure")
+            guidance_parts.append("- Read relevant sections before editing")
+        if "edit_file" in enabled_tools:
+            guidance_parts.append("- Use `edit_file` for targeted changes (preferred)")
+        if "write_file" in enabled_tools:
+            guidance_parts.append("- Use `write_file` for creating files or full rewrites")
+        if "write_file_chunked" in enabled_tools:
+            guidance_parts.append("- Use `write_file_chunked` for large files (>~200 lines) to avoid output caps")
         if "list_files" in enabled_tools:
             guidance_parts.append("- Use `list_files` to explore directory structure")
         if "search_files" in enabled_tools:
@@ -200,34 +199,29 @@ def get_tool_guidance_section(enabled_tools: List[str]) -> str:
         guidance_parts.append("")
     
     # Search tools
-    search_tools = ["fast_grep", "search_files"]
+    search_tools = ["search_text", "search_files"]
     if any(tool in enabled_tools for tool in search_tools):
         guidance_parts.append("### Search & Discovery")
-        if "fast_grep" in enabled_tools:
-            guidance_parts.append("- Use `fast_grep` to search file contents with regex")
-            guidance_parts.append("- Be specific with patterns for better results")
+        if "search_text" in enabled_tools:
+            guidance_parts.append("- Use `search_text` to search file contents with regex")
         guidance_parts.append("")
     
     # Execution tools
     exec_tools = ["bash"]
     if any(tool in enabled_tools for tool in exec_tools):
         guidance_parts.append("### Command Execution")
-        if "bash" in enabled_tools:
-            guidance_parts.append("- Use `bash` for system commands and file operations")
-            guidance_parts.append("- Set appropriate timeouts (10-15s for quick, 60-120s for installs)")
-            guidance_parts.append("- On Windows, use PowerShell commands")
+        guidance_parts.append("- Follow the Runtime Environment block for native shell syntax and chaining")
+        guidance_parts.append("- Set appropriate timeouts (default 30s, hard cap 300s)")
         guidance_parts.append("")
     
     # Web tools
-    web_tools = ["web_search", "web_fetch"]
+    web_tools = ["web_search", "url_fetch"]
     if any(tool in enabled_tools for tool in web_tools):
         guidance_parts.append("### Web Access")
         if "web_search" in enabled_tools:
-            guidance_parts.append("- Use `web_search` for current/recent information")
-            guidance_parts.append("- Use web tools autonomously when the task benefits — you do not need to ask the user before each search")
-            guidance_parts.append("- Use specific, narrow search queries (2-4 keywords)")
-        if "web_fetch" in enabled_tools:
-            guidance_parts.append("- Use `web_fetch` to retrieve specific URLs")
+            guidance_parts.append("- Use `web_search` for current/recent information with concise queries")
+        if "url_fetch" in enabled_tools:
+            guidance_parts.append("- Use `url_fetch` to retrieve specific URLs")
         guidance_parts.append("")
     
     return "\n".join(guidance_parts)
@@ -283,56 +277,36 @@ def build_system_prompt(
     reasoning_level: str = "medium",
     plan_mode: bool = True,
     session_state: Optional[Dict[str, Any]] = None,
+    workspace_root: Optional[str] = None,
+    custom_instructions: str = "",
 ) -> str:
-    """
-    Build a complete system prompt using the section-based pattern.
-    
-    This is the main entry point for building prompts.
-    
-    Args:
-        model_name: The name of the model
-        role: Agent role ('general', 'engineer', 'copilot')
-        tools: List of available tools
-        reasoning_level: Reasoning depth
-        plan_mode: Whether plan mode is enabled
-        session_state: Current session state
-    
-    Returns:
-        Complete system prompt
-    """
+    """Build a compact, modular, OS-agnostic system prompt from sections."""
     if tools is None:
         tools = []
     if session_state is None:
         session_state = {}
-    
-    # Extract tool names
+
     enabled_tools = []
     for tool in tools:
         if isinstance(tool, dict) and "function" in tool:
             enabled_tools.append(tool["function"].get("name", ""))
         elif hasattr(tool, "name"):
             enabled_tools.append(tool.name)
-    
-    # Build prompt using PromptBuilder
+
+    from logicore.config.prompts import PROMPT_TEMPLATES, build_runtime_env_block
+
+    role_key = str(role or "general").strip().lower()
+    if role_key not in PROMPT_TEMPLATES:
+        role_key = "default"
+
     builder = PromptBuilder()
-    
-    # Add static sections
-    builder.add_static_section("identity", lambda: f"""You are an AI Assistant from the Logicore Framework. You are powered by {model_name}.
-
-## Identity
-You are a versatile AI assistant designed to help with a wide range of tasks. You combine strong reasoning with practical tool access and thoughtful analysis.
-
-Core traits:
-- Helpful - you genuinely try to understand and address what users need
-- Capable - you have tools available for various tasks
-- Adaptive - you match the user's communication style
-- Thoughtful - you explain your reasoning before taking action""")
-    
-    builder.add_static_section("tool_guidance", lambda: get_tool_guidance_section(enabled_tools))
-    
-    # Add dynamic sections
+    builder.add_static_section("identity", lambda: PROMPT_TEMPLATES[role_key].format(model_name=model_name))
+    builder.add_static_section("runtime_env", lambda: build_runtime_env_block(workspace_root=workspace_root))
+    if enabled_tools:
+        builder.add_static_section("tool_guidance", lambda: get_tool_guidance_section(enabled_tools))
+    if custom_instructions and custom_instructions.strip():
+        ci = custom_instructions.strip()
+        builder.add_static_section("custom_instructions", lambda: f"## Custom Instructions\n{ci}")
     if session_state:
         builder.add_dynamic_section("session_guidance", lambda: get_session_guidance_section(session_state))
-    
-    # Build and return
     return builder.build(context=session_state)

@@ -8,11 +8,6 @@ from .agent.variants.copilot import CopilotAgent
 from .agent.variants.mcp import MCPAgent
 from .agent.variants.smart import SmartAgent
 from .agent.variants.basic import BasicAgent, create_agent, tool
-from .providers.ollama_provider import OllamaProvider
-from .providers.groq_provider import GroqProvider
-from .providers.gemini_provider import GeminiProvider
-from .providers.azure_provider import AzureProvider
-from .providers.custom_provider import CustomProvider
 from .providers.base import LLMProvider
 from .providers.factory import create_provider, register_provider
 from .mcp.client import MCPClientManager
@@ -23,6 +18,25 @@ from .stream.events import StreamEvent, StreamEventType
 from .stream.emitter import StreamEmitter
 from .stream.result import AgentRunResult
 from .stream.sse import as_sse, events_to_sse, SSE_DONE
+
+_LAZY_PROVIDER_EXPORTS = {
+    "OllamaProvider": ".providers.ollama_provider",
+    "GroqProvider": ".providers.groq_provider",
+    "GeminiProvider": ".providers.gemini_provider",
+    "AzureProvider": ".providers.azure_provider",
+    "CustomProvider": ".providers.custom_provider",
+}
+
+
+def __getattr__(name: str):
+    module_path = _LAZY_PROVIDER_EXPORTS.get(name)
+    if module_path is not None:
+        import importlib
+        mod = importlib.import_module(module_path, __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     # Core Agent

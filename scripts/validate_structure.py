@@ -43,7 +43,6 @@ classes = {
     "BasicAgent": logicore.BasicAgent,
     "MCPAgent": logicore.MCPAgent,
     "CopilotAgent": logicore.CopilotAgent,
-    "SessionManager": logicore.SessionManager,
     "TelemetryTracker": logicore.TelemetryTracker,
     "MCPClientManager": logicore.MCPClientManager,
     "ProviderGateway": logicore.ProviderGateway,
@@ -58,11 +57,11 @@ section("2. New Module Structure")
 module_tests = [
     ("logicore.agent", "from logicore.agent import Agent, AgentSession"),
     ("logicore.agent.variants", "from logicore.agent.variants import SmartAgent, BasicAgent, MCPAgent"),
-    ("logicore.session", "from logicore.session import SessionManager"),
+    ("logicore.storage", "from logicore.storage import StorageManager, SqliteBackend, create_storage"),
     ("logicore.telemetry", "from logicore.telemetry import TelemetryTracker"),
     ("logicore.mcp", "from logicore.mcp import MCPClientManager"),
     ("logicore.gateway", "from logicore.gateway import ProviderGateway, NormalizedMessage"),
-    ("logicore.runtime.context", "from logicore.runtime.context import ContextEngine, TokenEstimator"),
+    ("logicore.runtime.context", "from logicore.runtime.context import ContextEngineAdapter, TokenEstimator"),
     ("logicore.document", "from logicore.document import get_handler, BaseDocumentHandler"),
 ]
 
@@ -88,27 +87,26 @@ try:
     check(f"DANGEROUS_TOOLS: {len(DANGEROUS_TOOLS)}", len(DANGEROUS_TOOLS) > 0)
 
     tool_classes = [
-        "ReadFileTool", "CreateFileTool", "EditFileTool", "DeleteFileTool",
-        "ListFilesTool", "SearchFilesTool", "FastGrepTool",
+        "ReadFileTool", "WriteFileTool", "EditFileTool", "DeleteFileTool",
+        "ListFilesTool", "SearchFilesTool", "SearchTextTool",
         "_BashEngine",
         "WebSearchTool", "UrlFetchTool", "ImageSearchTool",
         "GitCommandTool",
         "ReadDocumentTool", "ConvertDocumentTool",
-        "NotesTool", "DateTimeTool", "ThinkTool", "SmartBashTool",
+        "NotesTool", "DateTimeTool", "ThinkTool", "BashTool",
         "MediaSearchTool",
         "AddCronJobTool", "ListCronJobsTool", "RemoveCronJobTool",
-        "TrackerCreateTool", "TrackerUpdateTool", "TrackerListTool",
         "EnterPlanModeTool", "SubmitPlanTool",
     ]
 
     tool_modules = {
         "ReadFileTool": "logicore.tools.filesystem",
-        "CreateFileTool": "logicore.tools.filesystem",
+        "WriteFileTool": "logicore.tools.filesystem",
         "EditFileTool": "logicore.tools.filesystem",
         "DeleteFileTool": "logicore.tools.filesystem",
         "ListFilesTool": "logicore.tools.filesystem",
         "SearchFilesTool": "logicore.tools.filesystem",
-        "FastGrepTool": "logicore.tools.filesystem",
+        "SearchTextTool": "logicore.tools.filesystem",
         "_BashEngine": "logicore.tools.execution",
         "WebSearchTool": "logicore.tools.web",
         "UrlFetchTool": "logicore.tools.web",
@@ -118,15 +116,12 @@ try:
         "ConvertDocumentTool": "logicore.tools.convert",
         "DateTimeTool": "logicore.tools.datetime",
         "NotesTool": "logicore.tools.notes",
-        "SmartBashTool": "logicore.tools.bash",
+        "BashTool": "logicore.tools.bash",
         "ThinkTool": "logicore.tools.think",
         "MediaSearchTool": "logicore.tools.media",
         "AddCronJobTool": "logicore.tools.cron",
         "ListCronJobsTool": "logicore.tools.cron",
         "RemoveCronJobTool": "logicore.tools.cron",
-        "TrackerCreateTool": "logicore.tools.tracker",
-        "TrackerUpdateTool": "logicore.tools.tracker",
-        "TrackerListTool": "logicore.tools.tracker",
         "EnterPlanModeTool": "logicore.tools.plan",
         "SubmitPlanTool": "logicore.tools.plan",
     }
@@ -191,29 +186,25 @@ try:
         get_model_context_window, estimate_tokens, estimate_message_tokens,
         MODEL_CONTEXT_WINDOWS,
     )
-    from logicore.runtime.context.token_budget import TokenBudget, TokenUsage, TokenCategory
+    from logicore.runtime.context import ContextEngineAdapter, ExperimentContextAdapter
     check("Context module imports OK", True)
 
-    budget = TokenBudget(config=__import__('logicore.runtime.config', fromlist=['RuntimeConfig']).RuntimeConfig.from_settings(), model_name="gpt-4o")
-    check(f"TokenBudget created (window={budget.context_window})", budget.context_window == 128000)
+    check(f"get_model_context_window('gpt-4o')", get_model_context_window("gpt-4o") == 128000)
     check(f"estimate_tokens('hello')", estimate_tokens("hello") == 1)
     check(f"estimate_tokens('Hello, world!')", estimate_tokens("Hello, world!") >= 3)
     check(f"get_model_context_window('gpt-4')", get_model_context_window("gpt-4") == 8192)
-
-    usage = TokenUsage()
-    check(f"TokenUsage created", usage is not None)
 
 except Exception as e:
     check("Context module", False, str(e))
     errors.append(f"Context module: {e}")
 
-# -- 6. Session & Telemetry --
-section("6. Session & Telemetry")
+# -- 6. Storage & Telemetry --
+section("6. Storage & Telemetry")
 
 try:
-    from logicore.session import SessionStorage, SessionManager
-    sm = SessionManager()
-    check("SessionManager instantiated", True)
+    from logicore.storage import SqliteBackend, StorageManager
+    with StorageManager.from_backends(db=SqliteBackend(":memory:")) as sm:
+        check("StorageManager instantiated", sm.initialized)
 
     from logicore.telemetry import TelemetryTracker
     tt = TelemetryTracker(enabled=True)
@@ -221,8 +212,8 @@ try:
     check("TelemetryTracker enabled", tt.enabled)
 
 except Exception as e:
-    check("Session/Telemetry", False, str(e))
-    errors.append(f"Session/Telemetry: {e}")
+    check("Storage/Telemetry", False, str(e))
+    errors.append(f"Storage/Telemetry: {e}")
 
 # -- 7. MCP & Gateway --
 section("7. MCP & Gateway")

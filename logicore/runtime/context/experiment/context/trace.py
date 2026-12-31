@@ -18,6 +18,10 @@ class ContextTrace:
     def __init__(self, verbose: bool = True):
         self.verbose = verbose
         self.events: List[ContextTraceEvent] = []
+        # Optional TUI sink(stage, action, details): when set, emit() routes
+        # there instead of print(), so trace lines cannot corrupt streamed
+        # output on the terminal. None (default) keeps plain print behaviour.
+        self.sink = None
 
     def append(self, stage: str, action: str, **details: Any) -> None:
         """Record an event without printing it (routine budget bookkeeping)."""
@@ -27,4 +31,7 @@ class ContextTrace:
     def emit(self, stage: str, action: str, **details: Any) -> None:
         self.append(stage, action, **details)
         if self.verbose:
-            print(f"[ctx:{stage}] {action} {json.dumps(details, ensure_ascii=False, default=str)}", flush=True)
+            if self.sink is not None:
+                self.sink(stage, action, details)
+            else:
+                print(f"[ctx:{stage}] {action} {json.dumps(details, ensure_ascii=False, default=str)}", flush=True)

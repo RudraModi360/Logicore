@@ -24,9 +24,14 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import threading
 from typing import List, Dict, Any, Optional, Callable
 
 logger = logging.getLogger(__name__)
+
+_HF_CACHE_LOCK = threading.Lock()
+_HF_COUNTER_CACHE: Dict[str, Optional[Callable[[str], int]]] = {}
 
 # === Optional tiktoken import ===
 try:
@@ -331,16 +336,38 @@ class TokenEstimator:
         return self._default_counter
 
     @staticmethod
-    def _try_hf_counter(model: str) -> Optional[Callable[[str], int]]:
+    def _try_hf_counter(model: str, *, allow_download: Optional[bool] = None) -> Optional[Callable[[str], int]]:
+        """Load a cached local HuggingFace tokenizer without blocking network fetches.
+
+        Actual billed/reported token counts ALWAYS come from the provider
+        response via ``logicore.telemetry.canonical.normalize_usage``. This
+        helper is strictly for pre-request sizing on custom endpoints, so it
+        defaults to ``local_files_only=True`` unless explicitly opted in via
+        ``allow_download=True`` or ``LOGICORE_ALLOW_HF_TOKENIZER_DOWNLOAD=1``.
+        """
         if not model or model == "default":
             return None
+        if allow_download is None:
+            allow_download = os.environ.get("LOGICORE_ALLOW_HF_TOKENIZER_DOWNLOAD", "").strip().lower() in ("1", "true", "yes")
+        cache_key = f"{model}::dl={int(bool(allow_download))}"
+        with _HF_CACHE_LOCK:
+            if cache_key in _HF_COUNTER_CACHE:
+                return _HF_COUNTER_CACHE[cache_key]
         try:
             from transformers import AutoTokenizer
         except Exception:
+            with _HF_CACHE_LOCK:
+                _HF_COUNTER_CACHE[cache_key] = None
             return None
         try:
-            tok = AutoTokenizer.from_pretrained(model, trust_remote_code=False)
+            tok = AutoTokenizer.from_pretrained(
+                model,
+                trust_remote_code=False,
+                local_files_only=not allow_download,
+            )
         except Exception:
+            with _HF_CACHE_LOCK:
+                _HF_COUNTER_CACHE[cache_key] = None
             return None
 
         def _count(text: str) -> int:
@@ -350,6 +377,9 @@ class TokenEstimator:
                 return len(tok.encode(text, add_special_tokens=False))
             except Exception:
                 return max(1, len(text) // 4)
+
+        with _HF_CACHE_LOCK:
+            _HF_COUNTER_CACHE[cache_key] = _count
         return _count
 
     @staticmethod

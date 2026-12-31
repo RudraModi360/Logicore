@@ -9,6 +9,7 @@ import shutil
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import Config
@@ -104,10 +105,12 @@ def _compile_query(query: str) -> Tuple[Optional[re.Pattern[str]], List[str]]:
         rx = re.compile(pattern, re.I)
     except re.error:
         rx = re.compile(re.escape(q), re.I)
-    raw_tokens = [
-        t.lower()
-        for t in re.findall(r"[$₹€£]\d+(?:[.,]\d+)?|[A-Za-z0-9_./:-]{2,}", q)
-    ]
+    import unicodedata
+    raw_tokens = []
+    for tok in re.findall(r"[$₹€£]\d+(?:[.,]\d+)?|[^\s,;:!?()\[\]{}\"'<>=+|\\]+", q):
+        low_t = tok.strip(".").lower()
+        if len(low_t) >= 2 and any(unicodedata.category(ch)[0] in ("L", "N") for ch in low_t):
+            raw_tokens.append(low_t)
     terms = [t for t in dict.fromkeys(raw_tokens) if t not in _STOPWORDS] or list(dict.fromkeys(raw_tokens))
     return rx, terms
 
@@ -169,6 +172,40 @@ class SessionStore:
         return os.path.join(self.dir, "spill")
 
     @property
+    def attachments_dir(self) -> str:
+        return os.path.join(self.dir, "attachments")
+
+    def save_attachment(self, data: bytes, ext: str) -> str:
+        """Store processed image bytes under their content hash; return attachments/<name>."""
+        import hashlib
+
+        digest = hashlib.sha256(data).hexdigest()[:16]
+        safe_ext = ext if ext.startswith(".") and ext[1:].isalnum() else ".png"
+        fname = digest + safe_ext
+        os.makedirs(self.attachments_dir, exist_ok=True)
+        path = os.path.join(self.attachments_dir, fname)
+        if not os.path.isfile(path):
+            atomic_write_bytes(path, data)
+        return "attachments/" + fname
+
+    def attachment_path(self, rel: str) -> str:
+        """Absolute path for an attachments/<name> descriptor (traversal-safe)."""
+        base = os.path.basename(str(rel or ""))
+        return os.path.join(self.attachments_dir, base)
+
+    def attachment_data_url(self, desc: Dict[str, Any]) -> Optional[str]:
+        import base64
+
+        path = self.attachment_path(str((desc or {}).get("path") or ""))
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            return None
+        mime = str((desc or {}).get("mime") or "image/png")
+        return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+
+    @property
     def transcript_path(self) -> str:
         return os.path.join(self.dir, "transcript.jsonl")
 
@@ -184,10 +221,16 @@ class SessionStore:
         return self.sid
 
     def open_session(self, sid: str) -> bool:
-        path = os.path.join(self.root, sid)
+        from logicore.storage.utils import resolve_under_root, validate_identifier
+
+        try:
+            safe_sid = validate_identifier(sid, "session_id")
+            path = str(resolve_under_root(Path(self.root), safe_sid))
+        except ValueError:
+            return False
         if not os.path.isfile(os.path.join(path, "state.json")):
             return False
-        self.sid, self.dir = sid, path
+        self.sid, self.dir = safe_sid, path
         os.makedirs(self.spill_dir, exist_ok=True)
         self._transcript_seq = len(_read_jsonl_records(self.transcript_path))
         return True
@@ -219,6 +262,8 @@ class SessionStore:
         except OSError:
             return items
         for name in names:
+            if self.is_tombstoned(name):
+                continue
             state_path = os.path.join(self.root, name, "state.json")
             if not os.path.isfile(state_path):
                 continue
@@ -258,6 +303,8 @@ class SessionStore:
         seq = self._transcript_seq
         payload = dict(record)
         payload.setdefault("seq", seq)
+        if self.is_tombstoned(self.sid):
+            return seq  # deleted session: drop transcript writes silently
         try:
             with open(self.transcript_path, "a", encoding="utf-8") as handle:
                 handle.write(_dumps_jsonl(payload) + "\n")
@@ -275,6 +322,10 @@ class SessionStore:
     def _searchable_record_text(rec: Dict[str, Any]) -> str:
         msg = rec.get("msg") or {}
         parts = [str(msg.get("content") or "")]
+        for img in ((msg.get("_meta") or {}).get("images") or []):
+            if isinstance(img, dict):
+                parts.append(f"image {img.get('source_name', '')} {img.get('path', '')} "
+                             f"{img.get('width', '')}x{img.get('height', '')}")
         if msg.get("tool_name"):
             parts.append(str(msg["tool_name"]))
         for call in msg.get("tool_calls") or []:
@@ -438,8 +489,27 @@ class SessionStore:
         """Load the newest context-maintenance records for this session."""
         return _read_jsonl_records(os.path.join(self.dir, "context_events.jsonl"))[-limit:]
 
+    def tombstone_path(self, sid: str) -> str:
+        """Marker file for a deleted session (shared across servers/processes)."""
+        from logicore.storage.utils import validate_identifier
+
+        safe_sid = validate_identifier(sid, "session_id")
+        return os.path.join(self.root, ".deleted-" + safe_sid)
+
+    def is_tombstoned(self, sid: str) -> bool:
+        if not sid:
+            return False
+        try:
+            return os.path.isfile(self.tombstone_path(sid))
+        except ValueError:
+            return False
+
     def save_snapshot(self, data: Dict[str, Any]) -> None:
         try:
+            # Never resurrect a deleted session: another server/process sharing
+            # this disk may have deleted it while this one still holds it active.
+            if self.is_tombstoned(self.sid):
+                return
             payload = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
             atomic_write_bytes(os.path.join(self.dir, "state.json"), payload)
         except OSError:
@@ -453,6 +523,8 @@ class SessionStore:
             return None
 
     def prune(self, days: int) -> None:
+        if days <= 0:
+            return
         cutoff = time.time() - days * 86400
         try:
             for name in os.listdir(self.root):

@@ -1,5 +1,5 @@
 from typing import Optional, Dict, Any
-from .base import LLMProvider
+from .base import LLMProvider, ProviderCapability
 from logicore.config.settings import get_api_key
 from logicore.providers.utils import normalize_openai_base_url
 
@@ -14,6 +14,13 @@ class GeminiProvider(LLMProvider):
         provider = GeminiProvider(model_name="gemini-pro", api_key="xxx", endpoint="http://localhost:8000")
     """
     provider_name = "gemini"
+    _capabilities = {
+        ProviderCapability.CHAT,
+        ProviderCapability.STREAMING,
+        ProviderCapability.TOOLS,
+        ProviderCapability.VISION,
+        ProviderCapability.JSON_MODE,
+    }
 
     def __init__(self, model_name: str, api_key: Optional[str] = None, endpoint: Optional[str] = None,
                  model_config: Optional[Dict[str, Any]] = None, **kwargs):

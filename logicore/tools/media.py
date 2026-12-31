@@ -45,6 +45,12 @@ class MediaSearchTool(BaseTool):
     )
     args_schema = MediaSearchParams
 
+    def is_read_only(self, args=None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args=None) -> bool:
+        return True
+
     def _search_images(self, query: str, num_results: int = 3) -> List[Dict[str, str]]:
         """
         Search for images using Google Custom Search API with image search enabled.

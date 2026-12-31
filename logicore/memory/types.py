@@ -54,6 +54,15 @@ class MemoryType(str, Enum):
     REFERENCE = "reference"
 
 
+class MemoryScope(str, Enum):
+    """Which memory root a memory belongs to (Persistent Memory v2)."""
+
+    WORKSPACE = "workspace"
+    GLOBAL = "global"
+    CUSTOM = "custom"
+    ARCHIVE = "archive"  # archive pointers only; never a write target
+
+
 # Mapping from legacy type to domain/kind
 LEGACY_TYPE_MAPPING = {
     MemoryType.USER: (MemoryDomain.IDENTITY, MemoryKind.FACT),
@@ -62,24 +71,6 @@ LEGACY_TYPE_MAPPING = {
     MemoryType.REFERENCE: (MemoryDomain.KNOWLEDGE, MemoryKind.POINTER),
     # Operational memories use OPERATIONAL domain and LESSON kind
     "operational": (MemoryDomain.OPERATIONAL, MemoryKind.LESSON),
-}
-
-
-# Half-life in days for decay scoring by stability
-STABILITY_HALF_LIFE_DAYS = {
-    MemoryStability.STABLE: 365,
-    MemoryStability.EVOLVING: 90,
-    MemoryStability.VOLATILE: 7,
-    MemoryStability.EPHEMERAL: 1,
-}
-
-
-# Max age in days before auto-forget by stability
-STABILITY_MAX_AGE_DAYS = {
-    MemoryStability.STABLE: float("inf"),
-    MemoryStability.EVOLVING: 730,
-    MemoryStability.VOLATILE: 30,
-    MemoryStability.EPHEMERAL: 3,
 }
 
 
@@ -100,6 +91,12 @@ class MemoryMetadata:
     expires_at: Optional[datetime] = None
     tags: List[str] = field(default_factory=list)
     related_to: List[str] = field(default_factory=list)
+    # --- Persistent Memory v2 additions (all optional for back-compat) ---
+    memory_id: Optional[str] = None  # e.g. "mem_042"; None for legacy files
+    scope: MemoryScope = MemoryScope.WORKSPACE
+    pinned: bool = False  # pinned memories are never rolled up/archived
+    last_accessed: Optional[datetime] = None
+    index_summary: Optional[str] = None  # one-line ACTIVE_INDEX summary; defaults to description
 
     def __post_init__(self):
         if self.created is None:
@@ -135,113 +132,44 @@ class MemoryHeader:
     expires_at: Optional[datetime] = None
     tags: List[str] = field(default_factory=list)
     related_to: List[str] = field(default_factory=list)
+    # --- Persistent Memory v2 additions ---
+    memory_id: Optional[str] = None
+    scope: Optional[MemoryScope] = None
+    pinned: bool = False
+    last_accessed: Optional[datetime] = None
+    updated: Optional[datetime] = None
+    index_summary: Optional[str] = None
 
 
 @dataclass
-class TopicDetection:
-    """Result of topic detection from user query."""
+class IndexEntry:
+    """One rendered line of ACTIVE_INDEX.md (v2)."""
 
-    primary_domain: MemoryDomain
-    secondary_domains: List[MemoryDomain]
-    keywords: List[str]
-    intent: str  # 'question' | 'task' | 'recall' | 'general'
+    memory_id: str
+    date: str  # YYYY-MM-DD of last update
+    scope: str  # workspace | global | custom
+    pinned: bool
+    summary: str
+    updated_at: Optional[datetime] = None
+
+    def render(self) -> str:
+        pin = " | pinned" if self.pinned else ""
+        return f"- [{self.memory_id} | {self.date} | {self.scope}{pin}] {self.summary}"
 
 
 @dataclass
-class MemoryScore:
-    """Scoring result for a memory during retrieval."""
+class ArchivePointer:
+    """One rolled-up period digest pointer line in ACTIVE_INDEX.md / ARCHIVE_INDEX.md (v2)."""
 
-    header: MemoryHeader
-    decay_score: float
-    ranking_score: float
-    domain_match: bool = False
+    archive_id: str  # e.g. "arc_2026_11"
+    period_key: str  # e.g. "2026-11"
+    date_range: str  # e.g. "2026-11-01..2026-11-30"
+    count: int
+    summary: str
+    file_ids: List[str] = field(default_factory=list)  # raw mem_* ids under archive/files/
 
-
-# Domain keyword vocabularies for topic detection
-DOMAIN_KEYWORDS = {
-    MemoryDomain.IDENTITY: [
-        "who am i",
-        "my role",
-        "my background",
-        "about me",
-        "my skills",
-        "my experience",
-        "my expertise",
-        "my job",
-        "my position",
-    ],
-    MemoryDomain.PREFERENCES: [
-        "prefer",
-        "like",
-        "dislike",
-        "style",
-        "habit",
-        "always",
-        "never",
-        "i want",
-        "i need",
-        "don't like",
-        "favorite",
-        "best",
-        "worst",
-    ],
-    MemoryDomain.RELATIONSHIPS: [
-        "team",
-        "colleague",
-        "family",
-        "friend",
-        "partner",
-        "manager",
-        "coworker",
-        "report",
-        "direct report",
-        "boss",
-    ],
-    MemoryDomain.KNOWLEDGE: [
-        "status",
-        "goal",
-        "deadline",
-        "bug",
-        "architecture",
-        "decision",
-        "project",
-        "task",
-        "issue",
-        "feature",
-        "requirement",
-    ],
-    MemoryDomain.DOMAIN: [
-        "domain",
-        "business",
-        "industry",
-        "market",
-        "customer",
-        "client",
-        "domain knowledge",
-        "domain expertise",
-        "domain context",
-    ],
-    MemoryDomain.ADDITIONAL_LEARNING: [
-        "learned",
-        "discovered",
-        "found out",
-        "realized",
-        "insight",
-        "pattern",
-        "observation",
-        "trend",
-        "anomaly",
-    ],
-    MemoryDomain.OPERATIONAL: [
-        "error",
-        "failure",
-        "recovery",
-        "retry",
-        "lesson",
-        "mistake",
-        "what went wrong",
-        "how to fix",
-        "avoid",
-        "don't do",
-    ],
-}
+    def render(self) -> str:
+        return (
+            f"- [{self.archive_id} | {self.date_range} | archive] "
+            f"{self.count} archived topics: {self.summary}"
+        )

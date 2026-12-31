@@ -30,8 +30,11 @@ async def main():
         debug=True
     )
     
-    # Chat with the agent
-    resp = await agent.chat("What is 15 * 23?", stream=True, streaming_funct=lambda t: print(t, end="", flush=True))
+    # Stream with the unified AgentRunResult API
+    run = await agent.astream("What is 15 * 23?")
+    async for tok in run.tokens():
+        print(tok, end="", flush=True)
+    resp = await run
     print()
 
 if __name__ == "__main__":

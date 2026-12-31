@@ -29,7 +29,7 @@ class SemanticAnalyzer:
         "read_file",
         "edit_file",
         "search_files",
-        "fast_grep",
+        "search_text",
         "list_files",
         "bash",
     }
@@ -114,9 +114,9 @@ class SemanticAnalyzer:
 
         return f"search::{pattern}::{directory}::{file_pattern}::{pattern_type}"
 
-    def _key_fast_grep(self, args: Dict[str, Any]) -> str:
+    def _key_search_text(self, args: Dict[str, Any]) -> str:
         """
-        fast_grep: same as search_files but simpler schema.
+        search_text: same as search_files but simpler schema.
         """
         keyword = (args.get("keyword") or "").lower().strip()
         directory = self._normalize_path(args.get("directory") or ".")

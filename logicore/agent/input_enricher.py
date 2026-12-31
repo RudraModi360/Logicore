@@ -25,9 +25,65 @@ class InputEnricher:
     Extracted from Agent to reduce god class size.
     """
     
-    def __init__(self, workspace_root: Optional[str] = None, debug: bool = False):
+    def __init__(
+        self,
+        workspace_root: Optional[str] = None,
+        debug: bool = False,
+        image_detail: str = "auto",
+        max_image_bytes: int = 10 * 1024 * 1024,
+        max_image_edge_auto: int = 1568,
+        max_image_edge_high: int = 3072,
+        image_jpeg_quality: int = 82,
+        vision_available: Optional[Any] = None,
+    ):
         self.workspace_root = workspace_root
         self.debug = debug
+        self.image_detail = image_detail
+        self.max_image_bytes = max_image_bytes
+        self.max_image_edge_auto = max_image_edge_auto
+        self.max_image_edge_high = max_image_edge_high
+        self.image_jpeg_quality = image_jpeg_quality
+        self.vision_available = vision_available
+
+    def _preprocess_local_image(self, local_path: str) -> Optional[Dict[str, Any]]:
+        """Preprocess a local image file into a normalized multimodal content part."""
+        try:
+            size = os.path.getsize(local_path)
+            if size > self.max_image_bytes:
+                logger.warning(
+                    "[InputEnricher] Image %s exceeds %d bytes (%d bytes); skipping inline attach",
+                    local_path, self.max_image_bytes, size,
+                )
+                return None
+            with open(local_path, "rb") as fh:
+                raw = fh.read()
+            from logicore.utilities.images import make_descriptor, process_image_bytes, to_data_url
+
+            processed = process_image_bytes(
+                raw,
+                detail=self.image_detail,
+                edge_auto=self.max_image_edge_auto,
+                edge_high=self.max_image_edge_high,
+                jpeg_quality=self.image_jpeg_quality,
+            )
+            name = os.path.basename(local_path)
+            desc = make_descriptor(
+                processed,
+                rel_path=f"attachments/{processed.sha[:16]}{processed.ext}",
+                source_name=name,
+                detail=self.image_detail,
+            )
+            return {
+                "type": "image_url",
+                "image_url": {"url": to_data_url(processed.data, processed.mime)},
+                "_image_name": name,
+                "_image_detail": desc["detail"],
+                "_est_tokens": desc["est_tokens"],
+                "_image_desc": desc,
+            }
+        except Exception as exc:
+            logger.debug("[InputEnricher] Image preprocessing failed for %s: %s", local_path, exc)
+            return {"type": "image_url", "image_url": {"url": local_path}}
     
     def _extract_references_from_text(self, text: str) -> List[str]:
         """Extract URL/local path-like references from free-form text."""
@@ -160,6 +216,12 @@ class InputEnricher:
         max_sources = 4
         max_chars_per_source = 1800
         processed = 0
+        vision_ok = True
+        if callable(self.vision_available):
+            try:
+                vision_ok = bool(self.vision_available())
+            except Exception:
+                vision_ok = True
         
         for ref in refs:
             if processed >= max_sources:
@@ -168,7 +230,7 @@ class InputEnricher:
             is_url = ref.startswith(("http://", "https://"))
             local_path = self._resolve_local_reference(ref) if not is_url else None
             
-            # Handle image references
+            # Handle image references: vision-first when available, OCR text fallback when text-only
             if self._is_image_reference(ref):
                 if is_url:
                     image_refs.append(ref)
@@ -176,10 +238,20 @@ class InputEnricher:
                     processed += 1
                     continue
                 if local_path:
-                    image_refs.append(local_path)
-                    cleaned_text = cleaned_text.replace(ref, " ")
-                    processed += 1
-                    continue
+                    if vision_ok:
+                        image_refs.append(local_path)
+                        cleaned_text = cleaned_text.replace(ref, " ")
+                        processed += 1
+                        continue
+                    extracted_img_text = self._extract_text_from_local_file(local_path)
+                    if extracted_img_text:
+                        snippet = extracted_img_text.strip()
+                        if len(snippet) > max_chars_per_source:
+                            snippet = snippet[:max_chars_per_source] + "\n...[truncated]"
+                        context_chunks.append(f"Source: {local_path}\n{snippet}")
+                        cleaned_text = cleaned_text.replace(ref, " ")
+                        processed += 1
+                        continue
             
             # Extract text from document/URL
             extracted = None
@@ -208,10 +280,16 @@ class InputEnricher:
         if image_refs:
             parts: List[Dict[str, Any]] = [{"type": "text", "text": cleaned_text}]
             for image_ref in image_refs:
-                parts.append({"type": "image_url", "image_url": {"url": image_ref}})
+                if image_ref.startswith(("http://", "https://")):
+                    parts.append({"type": "image_url", "image_url": {"url": image_ref}})
+                else:
+                    part = self._preprocess_local_image(image_ref)
+                    if part is not None:
+                        parts.append(part)
             if self.debug:
-                logger.debug(f"[InputEnricher] Enriched input: {len(image_refs)} image(s), {len(context_chunks)} text source(s)")
-            return parts
+                logger.debug(f"[InputEnricher] Enriched input: {len(parts) - 1} image(s), {len(context_chunks)} text source(s)")
+            if len(parts) > 1:
+                return parts
         
         if context_chunks and self.debug:
             logger.debug(f"[InputEnricher] Enriched input with {len(context_chunks)} text source(s)")

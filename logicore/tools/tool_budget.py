@@ -45,8 +45,8 @@ CORE_TOOL_NAMES: frozenset[str] = frozenset({
     # Task management (bookkeeping, always safe + needed)
     "task_create", "task_get", "task_update", "task_list", "task_next",
     # Filesystem (core reads/writes)
-    "read_file", "create_file", "edit_file", "delete_file",
-    "list_files", "search_files", "fast_grep",
+    "read_file", "write_file", "edit_file", "delete_file",
+    "list_files", "search_files", "search_text",
     # Execution (`bash` is listed under SmartAgent internals below)
     # Process management
     "list_processes", "kill_process", "get_process_info",

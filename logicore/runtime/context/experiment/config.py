@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Optional, Set, Union
+from typing import Optional, Set, Tuple, Union
 
 
 def parse_ctx_size(value: Union[int, str]) -> int:
@@ -30,19 +30,67 @@ def _env_int(name: str) -> Optional[int]:
     return parse_ctx_size(val) if val else None
 
 
+def _env_plain_int(name: str, default: int) -> int:
+    val = os.environ.get(name, "").strip()
+    try:
+        return int(val) if val else default
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    val = os.environ.get(name, "").strip()
+    try:
+        return float(val) if val else default
+    except ValueError:
+        return default
+
+
+def _env_str(name: str, default: str) -> str:
+    return (os.environ.get(name) or "").strip().lower() or default
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    val = (os.environ.get(name) or "").strip().lower()
+    if not val:
+        return default
+    return val in ("1", "true", "yes", "on")
+
+
+def _default_home() -> str:
+    """Where session state/transcripts live by default.
+
+    Visible in the current workspace as ``./intelligent_agent/`` (transcripts
+    at ``./intelligent_agent/sessions/<id>/transcript.jsonl``) instead of a
+    hidden home-directory folder, so sessions are right in front of the user.
+    ``AGENT_HOME`` still overrides.
+    """
+    env = os.environ.get("AGENT_HOME", "").strip()
+    if env:
+        return env
+    return os.path.join(os.getcwd(), "intelligent_agent")
+
+
 @dataclass
 class Config:
-    model: str = os.environ.get("AGENT_MODEL", "trymirai/Qwen3.5-9B-M")
+    model: str = (
+        (os.environ.get("AGENT_MODEL") or "").strip()
+        or (os.environ.get("AZURE_OPENAI_MODEL") or os.environ.get("AZURE_MODEL")
+            or os.environ.get("AZURE_DEPLOYMENT") or "").strip()
+        or "default"
+    )
     host: Optional[str] = os.environ.get("OLLAMA_HOST") or None
     provider: str = (
         os.environ.get("AGENT_PROVIDER")
-        or ("llama-cpp" if (os.environ.get("AGENT_BASE_URL") or os.environ.get("LLAMA_CPP_BASE_URL")) else "mirai")
+        or ("llama-cpp" if (os.environ.get("AGENT_BASE_URL") or os.environ.get("LLAMA_CPP_BASE_URL")) else "logicore")
     ).strip().lower()
     base_url: Optional[str] = os.environ.get("AGENT_BASE_URL") or os.environ.get("LLAMA_CPP_BASE_URL") or None
     api_key: Optional[str] = os.environ.get("AGENT_API_KEY") or os.environ.get("LLAMA_CPP_API_KEY") or None
-    num_ctx: int = parse_ctx_size(os.environ.get("AGENT_NUM_CTX", "131072"))  # 128k window default
+    num_ctx: int = parse_ctx_size(os.environ.get("AGENT_NUM_CTX") or "131072")  # 256k window default
     num_predict: Optional[int] = _env_int("AGENT_NUM_PREDICT")
     temperature: float = 0.2
+    system_prompt: str = ""
+    custom_instructions: str = ""
     request_timeout: float = 300.0
 
     # --- budget policy (fractions of the usable prompt space) ---
@@ -71,11 +119,26 @@ class Config:
     max_saved_items: Optional[int] = None
     max_urls_items: Optional[int] = None
 
-    # --- loop control ---
-    max_steps_per_turn: int = 25
+    # --- loop & goal control ---
+    max_steps_per_turn: int = 60
+    soft_steps_per_turn: int = 25
+    goal_checkpoint_interval: int = 8
+    goal_stall_steps: int = 8
+    parallel_read_workers: int = 4
     loop_warn: int = 3
     loop_stop: int = 5
+    max_loop_pivots: int = 2
+    loop_pivot_reflection: bool = True
     raise_on_llm_error: bool = False
+    benign_exit1_commands: Tuple[str, ...] = ("grep", "egrep", "fgrep", "rg", "diff", "cmp", "test", "[")
+    step_ledger_window: int = 8
+    max_milestones: int = 12
+    goal_followup_max_chars: int = 400
+    step_health_window: int = 4
+    step_failure_nudge_threshold: int = 2
+    max_premature_finish_checks: int = 1
+    enable_goal_loop: bool = True
+    resume_step_ledger_carryover: int = 3
 
     # --- reasoning models (Qwen3.x via Splash / llama.cpp / vLLM) ---
     # How much chain-of-thought an assistant message echoes back on the next
@@ -88,15 +151,79 @@ class Config:
     reasoning_retry_max: int = 2
     reasoning_retry_multiplier: int = 4
     reasoning_retry_effort: str = "minimal"   # Splash/llama.cpp reasoning_effort
+    # User-selected reasoning effort for EVERY call ("", "low", "medium",
+    # "high"). Empty = let the server decide. Sent as ``reasoning_effort``
+    # (OpenAI-compatible field accepted by NVIDIA NIM, vLLM, llama.cpp/Splash
+    # and Gemini's OpenAI-compat layer).
+    reasoning_effort: str = ""
+
+    # --- vision / images (only used when the active model accepts images) ---
+    # "auto" = attempt when the adapter declares vision support, with a
+    # strip-and-retry fallback if the endpoint rejects an image; "on"/"off"
+    # force the attempt / never send pixels.
+    vision: str = _env_str("AGENT_VISION", "auto")
+    # Optional separate model id used ONLY for turns that carry images (e.g.
+    # a vision-capable NIM model while the main chat model is text-only).
+    # Empty = send images to the main model (with strip-and-retry fallback).
+    vision_model: str = _env_str("AGENT_VISION_MODEL", "")
+    image_detail: str = _env_str("AGENT_IMAGE_DETAIL", "auto")  # auto | high | low
+    max_image_bytes: int = _env_plain_int("AGENT_MAX_IMAGE_BYTES", 10 * 1024 * 1024)
+    max_image_edge_auto: int = _env_plain_int("AGENT_MAX_IMAGE_EDGE", 1568)
+    max_image_edge_high: int = _env_plain_int("AGENT_MAX_IMAGE_EDGE_HIGH", 3072)
+    max_images_per_message: int = _env_plain_int("AGENT_MAX_IMAGES", 4)
+    max_image_ratio: float = 0.25   # share of prompt_limit one message's images may use
+    image_jpeg_quality: int = _env_plain_int("AGENT_IMAGE_QUALITY", 82)
+
+    # --- computer use (live desktop control; OFF unless opted in) ---
+    # AGENT_COMPUTER=1 or the CLI --computer flag. When off, the computer
+    # specs are not advertised to the model at all (token + safety).
+    computer_enabled: bool = _env_bool("AGENT_COMPUTER", False)
+    computer_screenshot_detail: str = _env_str("AGENT_COMPUTER_DETAIL", "auto")
+    computer_max_actions: int = _env_plain_int("AGENT_COMPUTER_MAX_ACTIONS", 20)
+    computer_batch_timeout: int = _env_plain_int("AGENT_COMPUTER_TIMEOUT", 60)
+    computer_action_delay_ms: int = _env_plain_int("AGENT_COMPUTER_DELAY_MS", 120)
+    computer_key_delay_ms: int = _env_plain_int("AGENT_COMPUTER_KEY_DELAY_MS", 8)
+    computer_paste_threshold: int = _env_plain_int("AGENT_COMPUTER_PASTE_THRESHOLD", 80)
+    computer_focus_timeout_s: int = _env_plain_int("AGENT_COMPUTER_FOCUS_TIMEOUT_S", 5)
+    computer_abort_on_focus_loss: bool = _env_bool("AGENT_COMPUTER_ABORT_ON_FOCUS_LOSS", True)
+    computer_keep_recent_screenshots: int = _env_plain_int("AGENT_COMPUTER_KEEP_SCREENSHOTS", 3)
+    computer_verify_click_crop: str = _env_str("AGENT_COMPUTER_VERIFY_CROP", "on_noop")  # off | on_noop | always
+    computer_max_type_chars: int = _env_plain_int("AGENT_COMPUTER_MAX_TYPE_CHARS", 5000)
+
+    # --- computer visual overlay (macOS click-through HUD; active when computer_enabled=True) ---
+    computer_overlay_enabled: bool = _env_bool("AGENT_COMPUTER_OVERLAY", True)
+    computer_overlay_border_width: int = _env_plain_int("AGENT_OVERLAY_BORDER_WIDTH", 5)
+    computer_overlay_border_color: str = _env_str("AGENT_OVERLAY_BORDER_COLOR", "#ff2d2d")
+    computer_overlay_blink_hz: float = _env_float("AGENT_OVERLAY_BLINK_HZ", 1.4)
+    computer_overlay_dot_radius: int = _env_plain_int("AGENT_OVERLAY_DOT_RADIUS", 14)
+    computer_overlay_dot_duration_s: float = _env_float("AGENT_OVERLAY_DOT_DURATION_S", 1.2)
+    computer_overlay_toast_duration_s: float = _env_float("AGENT_OVERLAY_TOAST_DURATION_S", 2.0)
+    computer_overlay_hint_duration_s: float = _env_float("AGENT_OVERLAY_HINT_DURATION_S", 2.8)
+    computer_overlay_position: str = _env_str("AGENT_OVERLAY_POSITION", "top-right")
+    computer_overlay_hide_in_screenshots: bool = _env_bool("AGENT_OVERLAY_HIDE_IN_SCREENSHOTS", True)
+
+    # --- computer sandbox & safety guardrails (config-driven) ---
+    # Modes: "prompt" (allow safe, prompt with timeout on critical, hard-block credentials),
+    # "strict" (auto-deny critical without prompting), "off" (disabled).
+    computer_sandbox_enabled: bool = _env_bool("AGENT_COMPUTER_SANDBOX", True)
+    computer_sandbox_mode: str = _env_str("AGENT_SANDBOX_MODE", "prompt")
+    computer_approval_timeout_s: float = float(_env_plain_int("AGENT_SANDBOX_TIMEOUT_S", 30))
+    computer_sandbox_gui_dialog: bool = _env_bool("AGENT_SANDBOX_GUI_DIALOG", True)
+    computer_sandbox_allowlist_only: bool = _env_bool("AGENT_SANDBOX_ALLOWLIST_ONLY", False)
+    computer_sandbox_workspace_only: bool = _env_bool("AGENT_SANDBOX_WORKSPACE_ONLY", False)
+    computer_sandbox_policy_path: str = (os.environ.get("AGENT_SANDBOX_POLICY") or "").strip()
+    computer_sandbox_allowed_apps: str = (os.environ.get("AGENT_SANDBOX_ALLOWED_APPS") or "").strip()
+    computer_sandbox_comm_apps: str = (os.environ.get("AGENT_SANDBOX_COMM_APPS") or "").strip()
+    computer_sandbox_gated_apps: str = (os.environ.get("AGENT_SANDBOX_GATED_APPS") or "").strip()
+    computer_sandbox_blocked_apps: str = (os.environ.get("AGENT_SANDBOX_BLOCKED_APPS") or "").strip()
+    computer_sandbox_gated_hotkeys: str = (os.environ.get("AGENT_SANDBOX_GATED_HOTKEYS") or "").strip()
+    computer_sandbox_gated_url_patterns: str = (os.environ.get("AGENT_SANDBOX_GATED_URLS") or "").strip()
+    computer_sandbox_gated_bash_patterns: str = (os.environ.get("AGENT_SANDBOX_GATED_BASH") or "").strip()
 
     # --- storage ---
-    home: str = os.environ.get("AGENT_HOME", os.path.join(os.path.expanduser("~"), ".intelligent_agent"))
-    retention_days: int = 14
-    # Deviation (DEVIATIONS.md #6): Logicore adapter sets this from
-    # Agent(save_transcripts=...) / LOGICORE_SAVE_TRANSCRIPTS. When False,
-    # transcript/episodic/context-event file writes and debug dumps are
-    # suppressed by the adapter (spill files still written — functional).
-    save_transcripts: bool = False
+    home: str = field(default_factory=_default_home)
+    # 0 or negative keeps sessions indefinitely; positive values prune by age.
+    retention_days: int = field(default_factory=lambda: _env_plain_int("AGENT_RETENTION_DAYS", 0))
 
     # --- tools ---
     bash_timeout: int = 30            # default seconds for one bash command
@@ -105,9 +232,12 @@ class Config:
     web_timeout: int = 10
     fetch_timeout: int = 20
     fetch_max_bytes: int = 3_000_000
-    verbose: bool = True
-    show_tools: bool = True          # always show tool calls/results (even with --quiet)
-    show_context: bool = True        # always show context budget passes (even with --quiet)
+    verbose: bool = False
+    show_tools: bool = False         # Logicore renders tool calls via StreamEmitter
+    show_context: bool = False       # Deviation #6: quiet unless opted in
+    # Deviation (DEVIATIONS.md #6): transcripts/debug off unless opted in.
+    save_transcripts: bool = False
+    workspace_root: Optional[str] = None
 
     _explicit: Set[str] = field(default_factory=set, init=False, repr=False, compare=False)
 
@@ -125,8 +255,8 @@ class Config:
             if getattr(self, name) is not None:
                 self._explicit.add(name)
         # ``model`` is not a derived field, but a provider that carries its own
-        # default model (NVIDIA NIM) needs to know the difference between
-        # "nobody said" and "the caller asked for this one".
+        # default model (NVIDIA NIM, Azure deployments) needs to know the
+        # difference between "nobody said" and "the caller asked for this one".
         if os.environ.get("AGENT_MODEL"):
             self._explicit.add("model")
         self.apply_context_scale()

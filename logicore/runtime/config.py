@@ -35,7 +35,7 @@ from enum import Enum
 
 # All environment access flows through the single config gateway.
 from logicore.config.env import _raw
-from logicore.agent.tool_guardrails import ToolCallGuardrailConfig
+
 
 
 def _get_canonical_model_windows() -> Dict[str, int]:
@@ -284,7 +284,7 @@ class PlannerConfig:
 
 
 def _default_plans_dir() -> str:
-    from logicore.config import settings
+    from logicore.config.settings import settings
     return str(settings.paths.plans_dir)
 
 
@@ -317,7 +317,7 @@ class RuntimeConfig:
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     reasoning: ReasoningConfig = field(default_factory=ReasoningConfig)
     planner: PlannerConfig = field(default_factory=PlannerConfig)
-    tool_loop_guardrails: ToolCallGuardrailConfig = field(default_factory=ToolCallGuardrailConfig)
+
     
     # Model-specific context windows (canonical source: context_engine.token_estimator)
     model_context_windows: Dict[str, int] = field(default_factory=lambda: _get_canonical_model_windows())
@@ -381,6 +381,7 @@ class RuntimeConfig:
             val = _raw(key)
             if val:
                 return val.lower() in ("true", "1", "yes", "on")
+            return default
 
         def get_env_list(key: str, default: List[str]) -> List[str]:
             val = _raw(key)

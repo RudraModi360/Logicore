@@ -37,64 +37,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from logicore import Agent
 from logicore.storage import create_storage
 from logicore.memory.manager import MemoryManager
-from logicore.stream.events import StreamEventType
+from logicore.stream import make_console_stream_handler
 from logicore.utils.colors import (
-    colored, error, tool_call, tool_result, info,
+    colored, error, info,
     DIM, RESET, GRAY, BLUE, GREEN, RED,
 )
-
-
-# ── Streaming event handler ────────────────────────────────────────────────
-
-def make_stream_handler():
-    """Returns an on_event callback that prints streaming events nicely."""
-    in_thinking = [False]
-
-    def on_event(ev):
-        if ev.type == StreamEventType.TOKEN:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(ev.data.get("delta", ""), end="", flush=True)
-
-        elif ev.type == StreamEventType.REASONING:
-            if not in_thinking[0]:
-                print(GRAY, end="", flush=True)
-                in_thinking[0] = True
-            print(ev.data.get("delta", ""), end="", flush=True)
-
-        elif ev.type == StreamEventType.TOOL_CALL_START:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            name = ev.data.get("name", "?")
-            args = ev.data.get("args", {})
-            print(f"\n{tool_call(name)}({json.dumps(args)[:100]})", flush=True)
-
-        elif ev.type == StreamEventType.TOOL_CALL_END:
-            preview = str(ev.data.get("preview", ""))[:280]
-            print(f" {tool_result(ev.data.get('success'), preview)}", flush=True)
-
-        elif ev.type == StreamEventType.TOOL_OUTPUT:
-            stream = ev.data.get("stream", "stdout")
-            line = ev.data.get("line", "")
-            if stream == "stderr":
-                print(f"{DIM}[stderr]{RESET} {line}", flush=True)
-            else:
-                print(line, flush=True)
-
-        elif ev.type == StreamEventType.ERROR:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(f"\n{error('[error]')} {ev.data.get('message')}", flush=True)
-
-        elif ev.type == StreamEventType.DONE:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-
-    return on_event
 
 
 # ── Main ───────────────────────────────────────────────────────────────────
@@ -124,7 +71,7 @@ async def main(provider: str, model: str, api_key: str = None, endpoint: str = N
     )
     await memory.start()
 
-    on_event = make_stream_handler()
+    on_event = make_console_stream_handler(preview_chars=280)
 
     try:
         while True:

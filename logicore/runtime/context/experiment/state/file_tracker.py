@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,12 +28,16 @@ class FileRecord:
 
 class FileTracker:
     def __init__(self) -> None:
+        self.workspace_root = None  # Optional callable returning the current session root.
+        self.vfs_version_fn = None  # Optional callable(path) -> version str | None for Logicore VFS files.
         self.records: Dict[str, FileRecord] = {}
         self.clear_epochs: Dict[str, int] = {}
+        self._lock = threading.RLock()
 
     def reset(self) -> None:
-        self.records.clear()
-        self.clear_epochs.clear()
+        with self._lock:
+            self.records.clear()
+            self.clear_epochs.clear()
 
     def _canonical_key(self, path_or_key: str) -> str:
         if path_or_key in self.records or path_or_key in self.clear_epochs:
@@ -40,85 +45,94 @@ class FileTracker:
         return path_key(path_or_key)
 
     def eviction_epoch(self, path_or_key: str) -> int:
-        return self.clear_epochs.get(self._canonical_key(path_or_key), 0)
+        with self._lock:
+            return self.clear_epochs.get(self._canonical_key(path_or_key), 0)
 
     def bump_eviction(self, path_or_key: str) -> int:
-        key = self._canonical_key(path_or_key)
-        epoch = self.clear_epochs.get(key, 0) + 1
-        self.clear_epochs[key] = epoch
-        return epoch
+        with self._lock:
+            key = self._canonical_key(path_or_key)
+            epoch = self.clear_epochs.get(key, 0) + 1
+            self.clear_epochs[key] = epoch
+            return epoch
 
     def get(self, path: str) -> Optional[FileRecord]:
-        return self.records.get(path_key(path))
+        with self._lock:
+            return self.records.get(path_key(path))
 
     def note_read(self, path: str, start: int, end: int, total: Optional[int], version: str) -> bool:
         """Returns True when the file changed since we last saw it (outside our own writes)."""
-        key = path_key(path)
-        rec = self.records.get(key)
-        changed = False
-        if rec is None:
-            rec = self.records[key] = FileRecord(path=os.path.abspath(path))
-        elif rec.version and rec.version != version:
-            changed = True
-            rec.reads = []
-        rec.version, rec.lines, rec.deleted = version, total, False
-        if end >= start >= 1:
-            rec.reads = merge_ranges(rec.reads + [[start, end]])
-        rec.changed_externally = False
-        rec.last_ts = time.time()
-        return changed
+        with self._lock:
+            key = path_key(path)
+            rec = self.records.get(key)
+            changed = False
+            if rec is None:
+                rec = self.records[key] = FileRecord(path=os.path.abspath(path))
+            elif rec.version and rec.version != version:
+                changed = True
+                rec.reads = []
+            rec.version, rec.lines, rec.deleted = version, total, False
+            if end >= start >= 1:
+                rec.reads = merge_ranges(rec.reads + [[start, end]])
+            rec.changed_externally = False
+            rec.last_ts = time.time()
+            return changed
 
     def note_write(self, path: str, version: str, lines: Optional[int], created: bool, edit: bool,
                    read_range: Optional[List[int]] = None) -> None:
-        key = path_key(path)
-        rec = self.records.get(key)
-        if rec is None:
-            rec = self.records[key] = FileRecord(path=os.path.abspath(path))
-        rec.version, rec.lines, rec.deleted = version, lines, False
-        if not edit:
-            rec.reads = [[1, lines]] if lines and lines >= 1 else []
-        else:
-            clamped = []
-            for a, b in rec.reads:
-                if lines is not None and a > lines:
-                    continue
-                clamped.append([a, min(b, lines) if lines is not None else b])
-            if read_range and read_range[1] >= read_range[0] >= 1:
-                clamped.append(read_range)
-            rec.reads = merge_ranges(clamped)
-        rec.changed_externally = False
-        rec.created = rec.created or created
-        if edit:
-            rec.edits += 1
-        else:
-            rec.writes += 1
-        rec.last_ts = time.time()
+        with self._lock:
+            key = path_key(path)
+            rec = self.records.get(key)
+            if rec is None:
+                rec = self.records[key] = FileRecord(path=os.path.abspath(path))
+            rec.version, rec.lines, rec.deleted = version, lines, False
+            if not edit:
+                rec.reads = [[1, lines]] if lines and lines >= 1 else []
+            else:
+                clamped = []
+                for a, b in rec.reads:
+                    if lines is not None and a > lines:
+                        continue
+                    clamped.append([a, min(b, lines) if lines is not None else b])
+                if read_range and read_range[1] >= read_range[0] >= 1:
+                    clamped.append(read_range)
+                rec.reads = merge_ranges(clamped)
+            rec.changed_externally = False
+            rec.created = rec.created or created
+            if edit:
+                rec.edits += 1
+            else:
+                rec.writes += 1
+            rec.last_ts = time.time()
 
     def note_cleared(self, path_or_key: str) -> None:
         """Clear tracked read ranges when a read_file message is evicted from context."""
-        key = self._canonical_key(path_or_key)
-        rec = self.records.get(key)
-        if rec is not None:
-            rec.reads = []
-        self.bump_eviction(key)
+        with self._lock:
+            key = self._canonical_key(path_or_key)
+            rec = self.records.get(key)
+            if rec is not None:
+                rec.reads = []
+            self.bump_eviction(key)
 
     def refresh(self) -> List[Tuple[str, str]]:
         """Detect changes made outside the agent. Returns [(key, new_version_or_'deleted')]."""
-        changed = []
-        for key, rec in self.records.items():
-            current = file_version(rec.path)
-            if current is None and not rec.deleted:
-                rec.deleted, rec.reads, rec.changed_externally = True, [], True
-                changed.append((key, "deleted"))
-            elif current is not None and current != rec.version:
-                rec.version, rec.reads, rec.changed_externally, rec.deleted = current, [], True, False
-                changed.append((key, current))
-        return changed
+        with self._lock:
+            changed = []
+            for key, rec in self.records.items():
+                current = self.vfs_version_fn(rec.path) if callable(self.vfs_version_fn) else None
+                if current is None:
+                    current = file_version(rec.path)
+                if current is None and not rec.deleted:
+                    rec.deleted, rec.reads, rec.changed_externally = True, [], True
+                    changed.append((key, "deleted"))
+                elif current is not None and current != rec.version:
+                    rec.version, rec.reads, rec.changed_externally, rec.deleted = current, [], True, False
+                    changed.append((key, current))
+            return changed
 
-    @staticmethod
-    def _short_path(path: str) -> str:
+    def _short_path(self, path: str) -> str:
         try:
-            rel = os.path.relpath(os.path.abspath(path), os.getcwd())
+            root = self.workspace_root() if self.workspace_root else os.getcwd()
+            rel = os.path.relpath(os.path.abspath(path), root)
             if rel == ".":
                 return "."
             if not rel.startswith("..") and not os.path.isabs(rel):
@@ -128,6 +142,10 @@ class FileTracker:
         return path
 
     def render(self, limit: int = 12) -> str:
+        with self._lock:
+            return self._render_locked(limit)
+
+    def _render_locked(self, limit: int = 12) -> str:
         if not self.records:
             return ""
         recs = sorted(self.records.values(), key=lambda r: r.last_ts, reverse=True)[:limit]
@@ -153,12 +171,14 @@ class FileTracker:
         return "\n".join(lines)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {k: asdict(v) for k, v in self.records.items()}
+        with self._lock:
+            return {k: asdict(v) for k, v in self.records.items()}
 
     def from_dict(self, data: Dict[str, Any]) -> None:
-        self.records = {}
-        for key, raw in (data or {}).items():
-            try:
-                self.records[key] = FileRecord(**raw)
-            except TypeError:
-                continue
+        with self._lock:
+            self.records = {}
+            for key, raw in (data or {}).items():
+                try:
+                    self.records[key] = FileRecord(**raw)
+                except TypeError:
+                    continue

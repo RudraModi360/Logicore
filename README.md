@@ -60,7 +60,7 @@ async def main():
     )
     
     response = await agent.chat("What's the weather in Seattle?")
-    print(response["content"])
+    print(response)
 
 asyncio.run(main())
 ```
@@ -142,16 +142,14 @@ agent = Agent(tools="full")
 
 | Level | Guide | Description |
 |-------|-------|-------------|
-| **Beginner** | [Installation](./docs/getting-started/installation.md) | Set up your environment |
-| | [Quickstart](./docs/getting-started/quickstart.md) | Build your first agent |
-| | [Basic Concepts](./docs/getting-started/concepts.md) | Core terminology |
-| **Intermediate** | [Agent Guide](./docs/guides/agents.md) | Agent types and configuration |
-| | [Tools Guide](./docs/guides/tools.md) | Custom tools and presets |
-| | [Skills Guide](./docs/guides/skills.md) | Building and using skills |
-| | [Memory Guide](./docs/guides/memory.md) | Persistent context |
-| **Advanced** | [API Reference](./docs/api/agent.md) | Complete API docs |
-| | [Architecture](./docs/guides/architecture.md) | System design |
-| | [Contributing](./docs/contributing.md) | Development guide |
+| **Beginner** | [Docs Home](./docs/README.md) | Overview, quick start, and starting-point guide |
+| | [Getting Started](./docs/getting-started.md) | Installation, providers, variants, approvals, streaming, env flags |
+| **Intermediate** | [Tools & Multi-Root Skills](./docs/skills-and-tools.md) | Built-in catalog, safety flags, presets, custom tools, `SKILL.md` bundles |
+| | [Case Studies & Recipes](./docs/case-studies-and-recipes.md) | Verified RAG, News, Finance, Educator, Coder, Hybrid Vision, and Memory recipes |
+| **Advanced** | [Base Classes & API Reference](./docs/api-reference.md) | LangChain-style reference of ABCs, Protocols, data types, args & return payloads |
+| | [Architecture & Runtime](./docs/architecture-and-runtime.md) | Core loop, 3-plane context, loop guard, parallelism policy, security boundaries |
+| | [Framework Comparison](./docs/framework-comparison.md) | Logicore vs. LangChain, LangGraph, CrewAI, Microsoft Agent Framework, Antigravity & ADK |
+| | [Handover Guide](./ARCHITECTURE.md) | Concise repository map and verification commands |
 
 ---
 
@@ -195,11 +193,12 @@ agent = Agent(tools="full")
 
 | Example | Description |
 |---------|-------------|
-| [Basic Chat](./examples/sample_agent.py) | Simple agent with custom tools |
-| [Streaming](./examples/streaming_chatbot.py) | Real-time token streaming |
-| [Smart Agent](./examples/simple_runtime_chatbot.py) | Reasoning-focused agent |
-| [Power Chatbot](./examples/power_chatbot.py) | Full-featured chatbot |
-| [Advanced Runtime](./examples/advanced_runtime_agent.py) | Production runtime setup |
+| [Minimal Agent](./examples/01_basics/minimal_agent.py) | Simple getting-started agent |
+| [Custom Tools](./examples/01_basics/custom_tools_agent.py) | Agent with custom Python tools |
+| [Streaming CLI](./examples/streaming_cli.py) | Real-time token streaming CLI |
+| [Smart Agent](./examples/07_agent_variants/smart_reasoning.py) | Reasoning-focused agent |
+| [Copilot Coding](./examples/07_agent_variants/copilot_coding.py) | Coding-focused agent |
+| [SSE Server](./examples/08_advanced/sse_server.py) | Production SSE streaming server |
 
 ---
 

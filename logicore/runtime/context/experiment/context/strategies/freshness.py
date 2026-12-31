@@ -11,7 +11,7 @@ from ..message import stub_message
 class FreshnessStrategy:
     # Only observations become stale. A write/edit result already describes the
     # new version and must never be replaced by a "re-read" marker.
-    READ_TOOLS = frozenset({"read_file", "search_text"})
+    READ_TOOLS = frozenset({"read_file", "search_text", "view_image"})
 
     def __init__(self, emit: Callable[..., None]):
         self.emit = emit

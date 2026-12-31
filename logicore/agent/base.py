@@ -14,6 +14,9 @@ import json
 import uuid
 import inspect
 import asyncio
+import contextvars
+import copy
+from contextlib import asynccontextmanager
 from typing import List, Dict, Any, Callable, Optional, Union, Tuple
 from datetime import datetime
 import logging
@@ -21,7 +24,7 @@ import logging
 from logicore.providers.base import LLMProvider
 from logicore.providers.factory import create_provider
 from logicore.config import settings
-from logicore.gateway.gateway import ProviderGateway, get_gateway_for_provider
+from logicore.gateway.gateway import ProviderGateway, get_resilient_gateway
 from logicore.tools import ALL_TOOL_SCHEMAS, SAFE_TOOLS, TOOL_PRESETS, ALWAYS_ON_TOOLS
 from logicore.config.prompts import get_system_prompt
 from logicore.skills import Skill, SkillLoader
@@ -76,6 +79,10 @@ class Agent:
         context_profile: Optional[str] = None,
         context_services: Optional[Dict[str, Any]] = None,
         context_mode: Optional[str] = None,
+        # Vision pipeline (P2): mode is "auto" | "on" | "off"; vision_model
+        # optionally routes turns carrying images to a dedicated vision model.
+        vision: str = "auto",
+        vision_model: Optional[Union[LLMProvider, str]] = None,
         # Experiment context debugging: when True, per-prepare wire dumps,
         # summarizer captures and full transcripts are kept on disk under
         # the session's context_experiment dir. Env LOGICORE_SAVE_TRANSCRIPTS
@@ -83,10 +90,18 @@ class Agent:
         save_transcripts: bool = False,
         # Storage (optional — enables session persistence)
         storage=None,
+        # Optional compact custom instructions appended cleanly to modular/default prompts
+        custom_instructions: str = "",
+        # Optional extra skill root directories searched by load_skill
+        skill_roots: Optional[List[str]] = None,
         # Composable components (optional overrides)
         tool_executor: Optional[ToolExecutor] = None,
         chat_orchestrator: Optional[ChatOrchestrator] = None,
         input_enricher: Optional[InputEnricher] = None,
+        # Persistent memory v2 (optional — opt-in PersistentMemory plugin;
+        # zero threads/hooks/tools/disk when omitted). Keyword placed last
+        # to preserve positional compatibility of existing parameters.
+        memory=None,
     ):
         # Provider setup
         if isinstance(provider, str):
@@ -106,8 +121,8 @@ class Agent:
             from logicore.logging_setup import setup_debug_logging
             setup_debug_logging()
 
-        # Gateway
-        self.gateway: ProviderGateway = get_gateway_for_provider(self.provider)
+        # Gateway (wrapped with ResilientGateway for retries, health tracking & failover)
+        self.gateway: ProviderGateway = get_resilient_gateway(self.provider)
         
         # Propagate reasoning level to gateway so providers that support it
         # (e.g. Ollama with `think` parameter) actually generate thinking tokens.
@@ -122,7 +137,14 @@ class Agent:
             logger.debug(f"Could not set debug attribute on provider: {e}")
 
         # System prompt
-        self.default_system_message = system_prompt or get_system_prompt(self.model_name, role)
+        self._custom_instructions = custom_instructions or ""
+        self._extra_skill_roots: List[str] = list(skill_roots) if skill_roots else []
+        self.default_system_message = system_prompt or get_system_prompt(
+            self.model_name,
+            role,
+            workspace_root=workspace_root,
+            custom_instructions=self._custom_instructions,
+        )
         self._custom_system_message = system_prompt
         self.max_iterations = max_iterations
         self.role = role
@@ -142,10 +164,22 @@ class Agent:
         self.session_cost_status = "unknown"
         self.session_cost_source = "none"
 
-        # Storage (optional session persistence)
-        # Only created when explicitly provided. Pass storage=create_storage()
-        # to enable session persistence. Without it, the agent runs stateless.
-        self._storage = storage
+        # Per-session usage tracking (prevents cross-session bleed & double-counting)
+        self._session_usage: Dict[str, Dict[str, Any]] = {}
+        self._persisted_file_hashes: Dict[str, Dict[str, str]] = {}
+
+        # Storage (optional session persistence — accepts StorageManager,
+        # DatabaseBackend, or MediaBackend; zero hidden writes when omitted)
+        self._storage = None
+        if storage is not None:
+            self.attach_storage(storage)
+
+        # Persistent memory v2 plugin state (opt-in via memory= or .use()).
+        # Attaching is deferred to the end of __init__ (needs tool_executor,
+        # orchestrator and the fully-built system prompt to exist first).
+        self._memory = None
+        self._persistent_memory_index: Optional[str] = None
+        self._plugins: List[Any] = []
 
         # Model profile (Plan 01): resolve the active model's context window,
         # tier and masking/compression ratios instead of assuming 128k.
@@ -175,7 +209,6 @@ class Agent:
             self.model_profile = ModelProfile.resolve(self.model_name, None)
 
         # Context engine
-        from logicore.runtime.context import ContextEngine
         from logicore.runtime.config import RuntimeConfig
         _rt_config = RuntimeConfig.from_settings()
         self.runtime_config = _rt_config
@@ -204,25 +237,12 @@ class Agent:
             for part in parts[:-1]:
                 obj = getattr(obj, part)
             setattr(obj, parts[-1], val)
-        from logicore.runtime.context import ContextEngine as _LegacyContextEngine
-        legacy_engine = _LegacyContextEngine(
-            config=_rt_config,
-            llm_provider=self.provider,
-            model_name=getattr(self, 'model_name', 'default'),
-            debug=debug,
-            telemetry_tracker=self.telemetry_tracker if self.telemetry_enabled else None,
-            session_provider=self.get_session,
-        )
-        # Wrap with migration bridge. When context_mode == "new_active", the
-        # bridge executes the v2 pipeline via self.context_store + Policy and
-        # falls back to the legacy engine on any error.
+
         from logicore.runtime.context.compat import ContextEngineAdapter
         self.context_engine = ContextEngineAdapter(
             agent=self,
-            legacy_engine=legacy_engine,
-            mode=context_mode or "off",
+            mode=context_mode or "experiment",
         )
-        self._core_context_engine = legacy_engine
 
         # Context v2 (S2): build and store the resolved policy without changing
         # the legacy context behavior.  The active mode is ``off`` during S0/S1,
@@ -236,11 +256,13 @@ class Agent:
         self.context_services = context_services
         self.context_mode = context_mode or "experiment"
         self.save_transcripts = save_transcripts
+        self.vision_mode = str(vision or "auto").strip().lower()
+        self.vision_model = vision_model
+        self._vision_gateway: Optional[ProviderGateway] = None
+        self._vision_gateway_built_for: Optional[Any] = None
+        self._init_api_key = api_key
+        self._init_endpoint = endpoint
         _v2_policy = ContextV2Policy() if context_policy is None else PolicyLoader.from_mapping(context_policy)
-        from logicore.runtime.context.store import ContextStore
-        from logicore.runtime.context.compat import ContextOwnershipAdapter
-        self.context_store = ContextStore()
-        self._context_ownership = ContextOwnershipAdapter(self.context_store)
         self.context_resolved_policy = PolicyResolver().resolve(
             session={"context_profile": context_profile} if context_profile else None,
             provider=self.provider,
@@ -260,19 +282,6 @@ class Agent:
         self._context_diagnostics_lock = False
 
         # Reasoning level
-        # Loop detection / recovery engine, wired into the chat loop via
-        # ChatOrchestrator. Built once from the shared runtime config so the
-        # agent can detect and recover from tool/content loops instead of
-        # silently burning its iteration budget and dying with no explanation.
-        try:
-            from logicore.runtime.loop_detection import LoopDetectionEngine
-            from logicore.runtime.turn_manager import TurnManager
-            self._loop_engine = LoopDetectionEngine(_rt_config)
-            self._turn_manager = TurnManager(_rt_config)
-        except Exception as e:
-            logger.debug(f"[Agent] Loop detection/recovery unavailable: {e}")
-            self._loop_engine = None
-            self._turn_manager = None
 
         self._reasoning_level = reasoning_level
         self._reasoning_controller = None
@@ -296,6 +305,12 @@ class Agent:
         # Task/session/plan history lives under the config-controlled root,
         # never the cwd. workspace_root (if any) stays for project-scoped use.
         self._task_base_dir = str(settings.paths.tasks_dir)
+        self._active_session_id = contextvars.ContextVar(f"logicore_session_{id(self)}", default=None)
+        self._task_managers = {}
+        self._task_stores = {}
+        self._task_tool_contexts = {}
+        self._execution_logs = {}
+        self._session_orchestrators = {}
         self._task_store = None
         self._task_manager = None
         self._task_tool_context = None  # Context for dependency injection
@@ -313,18 +328,11 @@ class Agent:
             except ImportError:
                 pass
 
-        # Tool Management
+        # Tool Management (workspace_root is scoped per-Agent via ToolContext —
+        # never mutate the module-global _workspace_root across concurrent agents).
         self.internal_tools = []
         self.disabled_tools = set()
-        self.workspace_root = workspace_root
-
-        # Wire workspace root to filesystem tools for path validation
-        if workspace_root:
-            try:
-                from logicore.tools.filesystem import set_workspace_root
-                set_workspace_root(workspace_root)
-            except ImportError:
-                pass
+        self.workspace_root = os.path.realpath(workspace_root) if workspace_root else None
         
         # Composable components
         # Fall back to env var so child subprocesses (e.g. bash tool running a
@@ -337,9 +345,18 @@ class Agent:
                 except (ValueError, TypeError):
                     pass
         self.tool_executor = tool_executor or ToolExecutor(
-            debug=debug, approval_timeout=approval_timeout, allow_tools=allow_tools,
+            debug=debug,
+            approval_timeout=approval_timeout,
+            allow_tools=allow_tools,
+            workspace_root=self.workspace_root,
         )
-        self.input_enricher = input_enricher or InputEnricher(workspace_root=workspace_root, debug=debug)
+        if tool_executor is not None and self.workspace_root and not getattr(tool_executor, "workspace_root", None):
+            tool_executor.workspace_root = self.workspace_root
+        self.input_enricher = input_enricher or InputEnricher(
+            workspace_root=workspace_root,
+            debug=debug,
+            vision_available=lambda: self._is_vision_enabled(),
+        )
         self._chat_orchestrator = chat_orchestrator or ChatOrchestrator(agent=self, debug=debug)
         
         # Skills Management
@@ -357,18 +374,21 @@ class Agent:
         self.supports_tools = False
         self.tools_disabled_reason = None
         
-        # Handle tools parameter
-        if tools is None:
+        # Handle tools parameter (check explicit tool_preset before empty/None defaults)
+        if tool_preset and tool_preset in TOOL_PRESETS and tools is None:
+            self.load_tools_preset(tool_preset)
+        elif tools is None:
             # PATH A: Lazy user — load ALL internal tools + skill metadata
             self.load_default_tools()
         elif tools == []:
-            # PATH B empty: structural only, respect load_plan_tools flag
-            self._load_structural_tools(
-                load_planning=load_plan_tools,
-                load_skills=(skills is not None and skills != [])
-            )
-        elif tool_preset and tool_preset in TOOL_PRESETS:
-            self.load_tools_preset(tool_preset)
+            if tool_preset and tool_preset in TOOL_PRESETS:
+                self.load_tools_preset(tool_preset)
+            else:
+                # PATH B empty: structural only, respect load_plan_tools flag
+                self._load_structural_tools(
+                    load_planning=load_plan_tools,
+                    load_skills=(skills is not None and skills != [])
+                )
         elif isinstance(tools, list):
             # PATH B explicit: resolve toolset names, load ONLY specified tools
             resolved = self._resolve_tools(tools)
@@ -389,6 +409,8 @@ class Agent:
                 self._load_plan_tools_only()
             # NO auto-skill loading — user passes skills=[...] explicitly
             self._rebuild_system_prompt_with_tools()
+        elif tool_preset and tool_preset in TOOL_PRESETS:
+            self.load_tools_preset(tool_preset)
         else:
             self.load_default_tools()
         
@@ -401,11 +423,15 @@ class Agent:
             "on_tool_end": None,
             "on_tool_approval": None,
             "on_final_message": None,
-            "on_token": None
         }
         
         # Tool Approval Control
         self.auto_approve_all = False
+
+        # Persistent memory plugin (opt-in): attach last, after tools, the
+        # orchestrator (hook system) and the system prompt all exist.
+        if memory is not None:
+            self.use(memory)
 
     # === Properties ===
     
@@ -455,49 +481,133 @@ class Agent:
 
     # === Storage Persistence ===
 
+    def attach_storage(self, storage: Any) -> Any:
+        """Attach a modular ``StorageManager``, ``DatabaseBackend``, or ``MediaBackend``.
+
+        Ensures the backend is initialized and returns the active ``StorageManager``.
+        """
+        from logicore.storage import StorageManager, DatabaseBackend, MediaBackend
+
+        if isinstance(storage, StorageManager):
+            manager = storage
+        elif isinstance(storage, DatabaseBackend):
+            manager = StorageManager.from_backends(db=storage)
+        elif isinstance(storage, MediaBackend):
+            if isinstance(self._storage, StorageManager):
+                self._storage._media = storage
+                storage.initialize()
+                return self._storage
+            manager = StorageManager.from_backends(media=storage)
+        else:
+            # Allow duck-typed storage managers in tests/custom integrations
+            manager = storage
+
+        if hasattr(manager, "initialized") and not manager.initialized and hasattr(manager, "initialize"):
+            manager.initialize()
+        self._storage = manager
+        return manager
+
+    def detach_storage(self) -> Any:
+        """Detach and return the currently attached storage manager without closing it."""
+        prev = self._storage
+        self._storage = None
+        return prev
+
+    # === Generic plugins (Persistent Memory v2) ===
+
+    def use(self, plugin: Any) -> Any:
+        """Attach a plugin (e.g. ``PersistentMemory``) and return ``self`` (fluent).
+
+        Mirrors ``attach_storage``: the plugin's ``attach_to(agent)`` owns
+        registration of its tools/hooks. Attaching mid-session is allowed:
+        a plugin that injects a static prompt section performs one prompt
+        rebuild (one-time prefix update), frozen thereafter.
+        """
+        attach = getattr(plugin, "attach_to", None)
+        if not callable(attach):
+            raise TypeError(f"plugin {plugin!r} does not provide attach_to(agent)")
+        attach(self)
+        if plugin not in self._plugins:
+            self._plugins.append(plugin)
+        if getattr(plugin, "_is_persistent_memory", False):
+            self._memory = plugin
+        return self
+
+    def unuse(self, plugin: Any) -> Any:
+        """Detach a plugin previously attached with :meth:`use` (returns ``self``)."""
+        detach = getattr(plugin, "detach_from", None)
+        if callable(detach):
+            detach(self)
+        if plugin in self._plugins:
+            self._plugins.remove(plugin)
+        if getattr(self, "_memory", None) is plugin:
+            self._memory = None
+        return self
+
     def _persist_session(self, session_id: str, response: str = "") -> None:
-        """Persist session and telemetry to storage (non-blocking, best-effort)."""
+        """Persist session and authoritative per-session telemetry (best-effort)."""
         if not self._storage or not self._storage.initialized:
             return
         try:
             session_obj = self.sessions.get(session_id)
             if not session_obj:
                 return
-            provider_name = self.provider.__class__.__name__ if hasattr(self, "provider") else ""
+            provider_name = getattr(self.provider, "provider_name", "") or (
+                self.provider.__class__.__name__ if hasattr(self, "provider") else ""
+            )
 
-            # Persist VFS files to Tier-3 assets folder (binary bytes); SQL keeps the
-            # filename -> path mapping so restore can rehydrate session.files.
+            # Persist only new/changed VFS files when a media backend is attached
             file_refs = []
-            if session_obj.files:
+            existing_meta = session_obj.metadata or {}
+            prev_refs = {
+                r.get("name"): r for r in (existing_meta.get("_vfs_files") or []) if isinstance(r, dict)
+            }
+            if session_obj.files and getattr(self._storage, "has_media", True):
+                from logicore.storage.utils import sha256_bytes
+
+                hash_map = self._persisted_file_hashes.setdefault(session_id, {})
                 for fname, content in session_obj.files.items():
                     file_id = self._safe_file_id(fname)
                     data = content.encode("utf-8") if isinstance(content, str) else content
+                    digest = sha256_bytes(data)
+                    if hash_map.get(fname) == digest and fname in prev_refs:
+                        file_refs.append(prev_refs[fname])
+                        continue
                     mime = self._guess_mime(fname)
                     info = self._storage.save_attachment(session_id, file_id, data, mime)
-                    file_refs.append({"name": fname, "path": info.path, "mime": info.mime})
+                    hash_map[fname] = digest
+                    file_refs.append({"name": fname, "path": info.path, "mime": info.mime, "sha256": info.sha256})
 
-            # Merge file refs into metadata (stored in SQL context column)
-            meta = dict(session_obj.metadata) if session_obj.metadata else {}
+            meta = dict(existing_meta)
             if file_refs:
                 meta["_vfs_files"] = file_refs
+                session_obj.metadata["_vfs_files"] = file_refs
 
-            self._storage.save_session(
-                session_id, session_obj.messages,
-                provider=provider_name, model=getattr(self, "model_name", ""),
-                metadata=meta if meta else None,
-            )
-            self._storage.save_telemetry(
-                session_id,
-                input_tokens=self.session_input_tokens,
-                output_tokens=self.session_output_tokens,
-                cache_read_tokens=self.session_cache_read_tokens,
-                cache_write_tokens=self.session_cache_write_tokens,
-                reasoning_tokens=self.session_reasoning_tokens,
-                api_calls=self.session_api_calls,
-            )
+            if getattr(self._storage, "has_db", True):
+                self._storage.save_session(
+                    session_id,
+                    session_obj.messages,
+                    provider=provider_name,
+                    model=getattr(self, "model_name", ""),
+                    metadata=meta if meta else None,
+                )
+                su = self._session_usage.get(session_id)
+                if su is not None:
+                    upsert = getattr(self._storage, "upsert_telemetry", None) or self._storage.save_telemetry
+                    upsert(
+                        session_id,
+                        input_tokens=int(su.get("input_tokens", 0)),
+                        output_tokens=int(su.get("output_tokens", 0)),
+                        cache_read_tokens=int(su.get("cache_read_tokens", 0)),
+                        cache_write_tokens=int(su.get("cache_write_tokens", 0)),
+                        reasoning_tokens=int(su.get("reasoning_tokens", 0)),
+                        tool_calls=int(su.get("tool_calls", 0)),
+                        api_calls=int(su.get("api_calls", 0)),
+                        estimated_cost_usd=float(su.get("estimated_cost_usd", 0.0)),
+                        cost_status=str(su.get("cost_status", "unknown")),
+                    )
         except Exception as e:
-            if self.debug:
-                logger.warning(f"[Agent] Storage persistence failed: {e}")
+            logger.warning(f"[Agent] Storage persistence failed for session={session_id}: {e}")
 
     # === Reasoning Level API ===
     
@@ -507,17 +617,21 @@ class Agent:
     
     @reasoning_level.setter
     def reasoning_level(self, level: str) -> None:
-        valid_levels = ["minimal", "low", "medium", "high", "deep"]
+        valid_levels = ["off", "none", "disabled", "minimal", "low", "medium", "high", "deep"]
         if level not in valid_levels:
             raise ValueError(f"Invalid reasoning level '{level}'. Must be one of: {valid_levels}")
         self._reasoning_level = level
-        # Propagate to gateway so Ollama `think` parameter stays in sync.
+        # Propagate to gateway so Ollama `think` parameter stays accurately in sync.
         _provider_name = getattr(self.provider, "provider_name", "").lower()
         if _provider_name == "ollama":
-            setattr(self.gateway, "think", True)
+            _think_enabled = level not in ("off", "none", "disabled")
+            setattr(self.gateway, "think", _think_enabled)
         if self._reasoning_controller:
             from logicore.runtime.reasoning import ReasoningLevel
             level_map = {
+                "off": ReasoningLevel.MINIMAL,
+                "none": ReasoningLevel.MINIMAL,
+                "disabled": ReasoningLevel.MINIMAL,
                 "minimal": ReasoningLevel.MINIMAL,
                 "low": ReasoningLevel.LOW,
                 "medium": ReasoningLevel.MEDIUM,
@@ -528,6 +642,75 @@ class Agent:
         if self.debug:
             logger.info(f"[Agent] Reasoning level set to: {level}")
     
+    def _is_vision_enabled(self, session_id: Optional[str] = None) -> bool:
+        """True when this agent should attach/show image pixels."""
+        checker = getattr(self.context_engine, "agent_vision_enabled", None)
+        if callable(checker):
+            if session_id is not None:
+                sid = session_id
+            else:
+                active = getattr(self, "_active_session_id", None)
+                sid = active.get() if active is not None else None
+            try:
+                return bool(checker(session_id=sid))
+            except TypeError:
+                try:
+                    return bool(checker(sid))
+                except TypeError:
+                    pass
+            except Exception:
+                pass
+        if self.vision_mode == "off":
+            return False
+        if self.vision_mode == "on" or self.vision_model:
+            return True
+        if session_id is not None:
+            sid = session_id
+        else:
+            active = getattr(self, "_active_session_id", None)
+            sid = active.get() if active is not None else None
+        orch = None
+        if sid is not None:
+            orch = self._session_orchestrators.get(sid) or self._chat_orchestrator
+        else:
+            orch = self._chat_orchestrator
+        if orch is not None and getattr(orch, "_vision_rejected", False):
+            return False
+        try:
+            from logicore.providers.base import ProviderCapability
+            return bool(self.provider.supports(ProviderCapability.VISION))
+        except Exception:
+            return False
+
+    def get_vision_gateway(self) -> Optional[ProviderGateway]:
+        """Lazily build and cache a gateway for ``self.vision_model`` (None when unset)."""
+        vm = self.vision_model
+        if not vm or (isinstance(vm, str) and not vm.strip()):
+            return None
+        key = vm.strip() if isinstance(vm, str) else id(vm)
+        if self._vision_gateway is not None and self._vision_gateway_built_for == key:
+            return self._vision_gateway
+        try:
+            if isinstance(vm, LLMProvider):
+                vprovider = vm
+            else:
+                vname = vm.strip()
+                if vname == self.model_name:
+                    return None
+                vprovider = create_provider(
+                    getattr(self.provider, "provider_name", "ollama"),
+                    vname,
+                    api_key=getattr(self.provider, "api_key", None) or self._init_api_key,
+                    endpoint=getattr(self.provider, "endpoint", None) or self._init_endpoint,
+                )
+            gw = get_resilient_gateway(vprovider)
+            self._vision_gateway = gw
+            self._vision_gateway_built_for = key
+            return gw
+        except Exception as exc:
+            logger.warning("[Agent] Could not initialize vision_model %r: %s", vm, exc)
+            return None
+
     def set_reasoning_level(self, level: str) -> None:
         self.reasoning_level = level
     
@@ -568,15 +751,27 @@ class Agent:
             )
         else:
             base_prompt = get_system_prompt(
-                model_name=self.model_name, 
+                model_name=self.model_name,
                 role=self.role,
                 tools=self.internal_tools,
                 plan_mode=self._plan_mode_enabled,
+                workspace_root=self.workspace_root,
+                custom_instructions=getattr(self, "_custom_instructions", ""),
             )
             self.default_system_message = assembler.assemble(
                 base_prompt, tools_section, skills_section, hidden_count
             )
-        
+
+        # Persistent Memory v2: re-apply the frozen index section on every
+        # rebuild so tool/skill registration never silently drops it. Set
+        # once at attach; the experiment adapter picks the change up as a
+        # one-time base-prompt swap (budget recalibration), then it is frozen.
+        _mem_index = getattr(self, "_persistent_memory_index", None)
+        if _mem_index and _mem_index not in self.default_system_message:
+            self.default_system_message = (
+                self.default_system_message.rstrip() + "\n\n" + _mem_index
+            )
+
         for session in self.sessions.values():
             if session.messages and session.messages[0].get("role") == "system":
                 session.messages[0]["content"] = self.default_system_message
@@ -639,60 +834,58 @@ class Agent:
 
     # === Skill Management ===
     
-    def _build_skills_prompt_section(self) -> str:
-        """Build the skills section for the system prompt.
-
-        Uses the indexed architecture: injects only the SKILL_INDEX.md routing
-        metadata, not full skill instructions. The agent uses the load_skill
-        tool to load full instructions on-demand when a task requires a skill.
-        """
-        if not self.skills:
-            return ""
-
-        # Read the skill index file
-        defaults_dir = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "skills", "defaults"
+    def _get_skill_roots(self) -> List[str]:
+        """Return ordered, deduplicated skill roots (workspace, custom, home, defaults)."""
+        from logicore.skills.installer import discover_skill_roots
+        return discover_skill_roots(
+            workspace_root=getattr(self, "workspace_root", None),
+            extra_roots=getattr(self, "_extra_skill_roots", None),
+            include_defaults=True,
+            include_user_home=True,
         )
-        index_path = os.path.join(defaults_dir, "SKILL_INDEX.md")
-        if os.path.exists(index_path):
-            with open(index_path, "r", encoding="utf-8") as f:
-                index_content = f.read().strip()
-        else:
-            # Fallback: build a minimal index from loaded skills
-            lines = ["# Skill Index", ""]
-            for skill in self.skills:
-                if skill.is_enabled:
-                    lines.append(f"- **{skill.name}**: {skill.description}")
-            index_content = "\n".join(lines)
 
-        return f"""
+    def _build_skills_prompt_section(self) -> str:
+        """Build a generic, prompt-injection-safe skills index for the system prompt.
 
-## Skills (REQUIRED for document tasks)
+        Emits JSON-quoted untrusted metadata (``id``, ``name``, ``description``) across
+        all loaded/discovered skill roots without hardcoding domain-specific wording.
+        """
+        from logicore.skills.installer import format_skills_prompt_lines
 
-**IMPORTANT**: For ANY task involving Word, Excel, PowerPoint, or PDF files, you MUST:
-1. First call `load_skill` with the skill name to get the full instructions
-2. Then follow those instructions exactly (they include code templates, library recommendations, and quality checks)
+        records: List[Dict[str, str]] = []
+        seen_ids: set[str] = set()
+        for skill in (self.skills or []):
+            if not getattr(skill, "is_enabled", True):
+                continue
+            sid = getattr(skill, "name", "") or ""
+            if not sid or sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            records.append({
+                "id": sid,
+                "name": getattr(getattr(skill, "metadata", None), "name", sid) or sid,
+                "description": getattr(skill, "description", "") or "",
+            })
 
-**Do NOT attempt document tasks without loading the skill first.** The skill contains critical information about available tools, code templates, and validation steps.
-
-Available skills:
-{index_content}
-"""
+        if not records:
+            return ""
+        body = format_skills_prompt_lines(records)
+        return f"\n\n## Skills\n{body}\n"
 
     def _load_default_skills(self):
-        """Load skill metadata for the index. Tools are registered on-demand via load_skill."""
-        defaults_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "defaults")
-        if os.path.exists(defaults_dir):
-            index_entries, direct_skills = SkillLoader.discover_with_index(defaults_dir)
+        """Load skill metadata across registered roots. Tools are registered on-demand via load_skill."""
+        if not hasattr(self, '_skill_index_entries'):
+            self._skill_index_entries = {}
+        for root_dir in self._get_skill_roots():
+            if not os.path.isdir(root_dir):
+                continue
+            index_entries, direct_skills = SkillLoader.discover_with_index(root_dir)
             for skill in direct_skills:
+                self._skill_index_entries.setdefault(skill.name, (root_dir, None))
                 self._register_skill_metadata(skill)
-            if not hasattr(self, '_skill_index_entries'):
-                self._skill_index_entries = {}
             for entry in index_entries:
-                self._skill_index_entries[entry.name] = (defaults_dir, entry)
-                # Load skill metadata only (skip capability discovery to save prompt space)
-                skill = SkillLoader.load_skill_by_index(defaults_dir, entry.name)
+                self._skill_index_entries.setdefault(entry.name, (root_dir, entry))
+                skill = SkillLoader.load_skill_by_index(root_dir, entry.name)
                 if skill:
                     self._register_skill_metadata(skill)
 
@@ -720,7 +913,12 @@ Available skills:
             self.internal_tools.extend(temp.schemas)
             tool = temp.get_tool(tool_name)
             if tool:
-                self.tool_executor.register_custom_tool(tool_name, tool.run)
+                self.tool_executor.register_custom_tool(
+                    tool_name,
+                    tool.run,
+                    description=getattr(tool, "description", ""),
+                    schema=getattr(tool, "schema", None),
+                )
 
     def _load_plan_tools_only(self):
         """Load plan + task tools without skills or other internals."""
@@ -1053,11 +1251,28 @@ Available skills:
         await manager.connect_to_servers()
         self.tool_executor.add_mcp_manager(manager)
 
-    def add_custom_tool(self, schema: Dict[str, Any], executor: Callable):
+    def add_custom_tool(
+        self,
+        schema: Dict[str, Any],
+        executor: Callable,
+        *,
+        is_read_only: Optional[bool] = None,
+        is_destructive: Optional[bool] = None,
+        requires_approval: Optional[bool] = None,
+    ):
         self.internal_tools.append(schema)
-        tool_name = schema.get("function", {}).get("name")
+        fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}
+        tool_name = fn.get("name")
         if tool_name:
-            self.tool_executor.register_custom_tool(tool_name, executor)
+            self.tool_executor.register_custom_tool(
+                tool_name,
+                executor,
+                description=str(fn.get("description") or getattr(executor, "__doc__", "") or ""),
+                schema=schema,
+                is_read_only=is_read_only,
+                is_destructive=is_destructive,
+                requires_approval=requires_approval,
+            )
             self.supports_tools = True
             self._rebuild_system_prompt_with_tools()
 
@@ -1147,6 +1362,11 @@ Available skills:
             policy=policy,
         )
         self._context_diagnostics = self._build_context_diagnostics(policy)
+        # Sync updated policy live into ContextEngineAdapter / active sessions.
+        if hasattr(self, "context_engine") and self.context_engine is not None:
+            self.context_engine.policy = policy
+            if hasattr(self.context_engine, "sync_policy"):
+                self.context_engine.sync_policy(policy)
         return self.context_resolved_policy
 
     def context_diagnostics(self) -> Dict[str, Any]:
@@ -1167,6 +1387,9 @@ Available skills:
             if restored is None:
                 restored = AgentSession(session_id, self.default_system_message)
             self.sessions[session_id] = restored
+        bind_messages = getattr(self.context_engine, "bind_session_messages", None)
+        if callable(bind_messages):
+            bind_messages(session_id, self.sessions[session_id].messages)
         return self.sessions[session_id]
 
     def _restore_session_from_storage(self, session_id: str):
@@ -1255,9 +1478,20 @@ Available skills:
         }.get(ext, "application/octet-stream")
 
     def clear_session(self, session_id: str = "default"):
+        lock = self._session_locks.get(session_id) if hasattr(self, "_session_locks") else None
+        if lock is not None and lock.locked():
+            raise RuntimeError("Cannot clear a session while a run is active")
         if session_id in self.sessions:
             self.sessions[session_id].clear_history()
         self.tool_executor.clear_session_approvals(session_id)
+        if hasattr(self, "_session_orchestrators"):
+            self._session_orchestrators.pop(session_id, None)
+        delete_context = getattr(self.context_engine, "delete_session", None)
+        if callable(delete_context):
+            delete_context(session_id)
+        if session_id == "default" and self._chat_orchestrator is not None:
+            self._chat_orchestrator._vision_rejected = False
+            self._chat_orchestrator._vision_succeeded = False
     
     def create_session(self, session_id: str = None, tags: Dict[str, str] = None) -> str:
         if session_id is None:
@@ -1285,13 +1519,39 @@ Available skills:
     def delete_session(self, session_id: str) -> bool:
         if session_id not in self.sessions:
             return False
+        lock = self._session_locks.get(session_id)
+        if lock is not None and lock.locked():
+            raise RuntimeError("Cannot delete a session while a run is active")
         del self.sessions[session_id]
         self.tool_executor.clear_session_approvals(session_id)
-        if self._task_store and self._task_store.task_list_id == session_id:
+        if session_id == "default":
             self._task_manager = None
             self._task_store = None
+            self._task_tool_context = None
+        self._task_managers.pop(session_id, None)
+        self._task_stores.pop(session_id, None)
+        self._task_tool_contexts.pop(session_id, None)
+        self._execution_logs.pop(session_id, None)
+        self._session_orchestrators.pop(session_id, None)
+        clear_context = getattr(self.context_engine, "delete_session", None)
+        if callable(clear_context):
+            clear_context(session_id)
         if session_id in self._session_progress_writers:
             del self._session_progress_writers[session_id]
+        if hasattr(self, "_session_locks"):
+            self._session_locks.pop(session_id, None)
+        if hasattr(self, "_prefix_cache_tracker") and isinstance(self._prefix_cache_tracker, dict):
+            self._prefix_cache_tracker.pop(f"_prefix_cache_prev_{session_id}", None)
+        if hasattr(self, "_session_usage"):
+            self._session_usage.pop(session_id, None)
+        if hasattr(self, "_persisted_file_hashes"):
+            self._persisted_file_hashes.pop(session_id, None)
+        if self._storage and getattr(self._storage, "initialized", False):
+            try:
+                if getattr(self._storage, "has_db", True):
+                    self._storage.delete_session(session_id)
+            except Exception as e:
+                logger.warning(f"[Agent] Failed to delete session={session_id} from storage: {e}")
         return True
     
     def get_session_by_tags(self, tags: Dict[str, str]) -> Optional[str]:
@@ -1355,7 +1615,7 @@ Available skills:
     def _normalize_tool_paths(self, session: AgentSession, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(args, dict):
             return args
-        file_tools = {"read_file", "edit_file", "create_file", "delete_file"}
+        file_tools = {"read_file", "edit_file", "write_file", "delete_file"}
         if tool_name not in file_tools:
             return args
         file_path = args.get("file_path")
@@ -1370,7 +1630,7 @@ Available skills:
         if not isinstance(last_dir, str) or not last_dir:
             return args
         candidate = os.path.join(last_dir, path_str)
-        if tool_name == "create_file" or os.path.exists(candidate):
+        if tool_name == "write_file" or os.path.exists(candidate):
             normalized = args.copy()
             normalized["file_path"] = candidate
             return normalized
@@ -1384,7 +1644,7 @@ Available skills:
             if isinstance(directory, str) and directory.strip() and directory.strip() != ".":
                 session.metadata["last_tool_directory"] = os.path.normpath(directory.strip())
             return
-        if tool_name in {"create_file", "read_file", "edit_file", "delete_file"} and isinstance(args, dict):
+        if tool_name in {"write_file", "read_file", "edit_file", "delete_file"} and isinstance(args, dict):
             file_path = args.get("file_path")
             if not isinstance(file_path, str) or not file_path.strip():
                 return
@@ -1404,22 +1664,104 @@ Available skills:
     # === Task Management ===
     
     def _ensure_task_manager(self, session_id: str = "default") -> None:
-        current_task_list_id = self._task_store.task_list_id if self._task_store else None
-        if self._task_manager is not None and current_task_list_id == session_id:
+        if session_id in self._task_managers:
             return
         from logicore.tasks import TaskManager, TaskStore, SessionProgressWriter, set_task_manager, set_agent_id, TaskToolContext
-        self._task_store = TaskStore(base_dir=self._task_base_dir, task_list_id=session_id)
-        self._task_manager = TaskManager(self._task_store)
+        store = TaskStore(base_dir=self._task_base_dir, task_list_id=session_id)
+        manager = TaskManager(store)
         # Create context for dependency injection (enables multi-agent scenarios)
-        self._task_tool_context = TaskToolContext(task_manager=self._task_manager, agent_id=self._agent_id)
-        # Keep backward compatibility with global state (deprecated for multi-agent)
-        set_task_manager(self._task_manager, owner_id=self._agent_id)
-        set_agent_id(self._agent_id, owner_id=self._agent_id)
+        context = TaskToolContext(task_manager=manager, agent_id=self._agent_id)
+        self._task_stores[session_id] = store
+        self._task_managers[session_id] = manager
+        self._task_tool_contexts[session_id] = context
+        if session_id == "default":
+            self._task_store, self._task_manager, self._task_tool_context = store, manager, context
         if session_id not in self._session_progress_writers:
             self._session_progress_writers[session_id] = SessionProgressWriter(
                 workspace_root=str(settings.paths.sessions_dir),
                 session_id=session_id,
             )
+
+    def get_task_manager(self, session_id: str = "default"):
+        self._ensure_task_manager(session_id)
+        return self._task_managers[session_id]
+
+    @property
+    def _task_manager(self):
+        sid = self._active_session_id.get()
+        return self._task_managers.get(sid) if sid is not None else getattr(self, "_default_task_manager", None)
+
+    @_task_manager.setter
+    def _task_manager(self, value):
+        self._default_task_manager = value
+
+    @property
+    def execution_log(self):
+        sid = self._active_session_id.get()
+        return self._execution_logs.setdefault(sid or "default", [])
+
+    @execution_log.setter
+    def execution_log(self, value):
+        sid = self._active_session_id.get()
+        self._execution_logs[sid or "default"] = value
+
+    def _orchestrator_for_session(self, session_id):
+        if session_id not in self._session_orchestrators:
+            orchestrator = copy.copy(self._chat_orchestrator)
+            if isinstance(orchestrator, ChatOrchestrator):
+                from logicore.agent.semantic_loop_guard import SemanticLoopGuard
+                from logicore.agent.feedback_handler import FeedbackHandler
+                from logicore.agent.turn_retry_state import TurnRetryState
+                orchestrator._semantic_guard = SemanticLoopGuard(
+                    workspace_root=self.workspace_root, tool_lookup=orchestrator._lookup_registered_tool
+                )
+                orchestrator._feedback_handler = FeedbackHandler()
+                orchestrator._turn_retry_state = TurnRetryState()
+                orchestrator._vision_rejected = False
+                orchestrator._vision_succeeded = False
+                orchestrator._last_response_hash = None
+                orchestrator._consecutive_same_response = 0
+                orchestrator._turn_number = 0
+            self._session_orchestrators[session_id] = orchestrator
+        return self._session_orchestrators[session_id]
+
+    @asynccontextmanager
+    async def _session_scope(self, session_id):
+        from logicore.tools.base import ToolContext, set_tool_context, reset_tool_context
+        async with self._get_session_lock(session_id):
+            token = self._active_session_id.set(session_id)
+            tool_token = None
+            try:
+                self._ensure_task_manager(session_id)
+                tool_token = set_tool_context(ToolContext(
+                    session_id=session_id, workspace_root=self.workspace_root,
+                    extras={"task_manager": self._task_managers[session_id],
+                            "task_tool_context": self._task_tool_contexts[session_id],
+                            "approval_timeout": getattr(self.tool_executor, "approval_timeout", None),
+                            "allow_tools": set(getattr(self.tool_executor, "allow_tools", set()) or ())},
+                ))
+                yield
+            finally:
+                if tool_token is not None:
+                    reset_tool_context(tool_token)
+                self._active_session_id.reset(token)
+
+    async def _persist_session_async(self, session_id: str, response: str = "") -> None:
+        # A worker cannot be stopped by cancelling its awaiting coroutine. Keep
+        # the session lock until the write really finishes to prevent a later
+        # turn from racing an abandoned write.
+        task = asyncio.create_task(asyncio.to_thread(self._persist_session, session_id, response))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+
+    async def get_all_tools(self) -> List[Dict[str, Any]]:
+        """Aggregate all enabled internal, custom, skill, and MCP tool schemas."""
+        return await self.tool_executor.get_all_tools(
+            self.internal_tools, self.disabled_tools
+        )
 
     # === Main Chat Method ===
     
@@ -1428,9 +1770,6 @@ Available skills:
         user_input: Union[str, List[Dict[str, Any]]], 
         session_id: str = None, 
         callbacks: Dict[str, Callable] = None, 
-        stream: bool = False, 
-        streaming_funct: Callable = None,
-        generate_walkthrough: bool = True,
         new_session: bool = False,
         session_tags: Dict[str, str] = None,
         **kwargs
@@ -1447,35 +1786,32 @@ Available skills:
             session = self.get_session(session_id)
             session.metadata["tags"] = session_tags
         
-        self._ensure_task_manager(session_id)
-        self.execution_log = []
-        self.execution_log.append(f"Agent Started Task. User Request: {str(user_input)[:200]}")
-        
-        # Enrich input
-        user_input = await self.input_enricher.enrich_async(user_input)
-        
-        try:
-            response = await self._chat_orchestrator.run(
-                user_input=user_input,
-                session_id=session_id,
-                callbacks=callbacks,
-                stream=stream,
-                streaming_funct=streaming_funct,
-                generate_walkthrough=generate_walkthrough,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            # Global guard: an unexpected error (e.g. a tool raising outside the
-            # executor's own try/except) must not kill the whole process. The
-            # streaming path already isolates producer errors; mirror that here.
-            logger.error(f"[Agent] Chat loop terminated unexpectedly: {e}")
-            response = f"Error during execution: {e}"
+        async with self._session_scope(session_id):
+            self.execution_log = []
+            self.execution_log.append(f"Agent Started Task. User Request: {str(user_input)[:200]}")
 
-        # Persist session + telemetry to storage (best-effort)
-        self._persist_session(session_id, response)
+            # Enrich input
+            user_input = await self.input_enricher.enrich_async(user_input)
 
-        return response
+            try:
+                response = await self._orchestrator_for_session(session_id).run(
+                    user_input=user_input,
+                    session_id=session_id,
+                    callbacks=callbacks,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                # Global guard: an unexpected error (e.g. a tool raising outside the
+                # executor's own try/except) must not kill the whole process. The
+                # streaming path already isolates producer errors; mirror that here.
+                logger.error(f"[Agent] Chat loop terminated unexpectedly: {e}")
+                response = f"Error during execution: {e}"
+
+            # Persist session + telemetry to storage (best-effort)
+            await self._persist_session_async(session_id, response)
+
+            return response
 
     # === Streaming (event-based) API ===
 
@@ -1484,7 +1820,6 @@ Available skills:
         user_input: Union[str, List[Dict[str, Any]]],
         session_id: str = None,
         callbacks: Dict[str, Callable] = None,
-        generate_walkthrough: bool = True,
         new_session: bool = False,
         session_tags: Dict[str, str] = None,
         **kwargs,
@@ -1516,12 +1851,6 @@ Available skills:
             session = self.get_session(session_id)
             session.metadata["tags"] = session_tags
 
-        self._ensure_task_manager(session_id)
-        self.execution_log = []
-        self.execution_log.append(f"Agent Started Task. User Request: {str(user_input)[:200]}")
-
-        user_input = await self.input_enricher.enrich_async(user_input)
-
         active_callbacks = self.callbacks.copy()
         if callbacks:
             active_callbacks.update(callbacks)
@@ -1529,39 +1858,54 @@ Available skills:
         emitter = StreamEmitter(session_id=session_id, run_id=uuid.uuid4().hex)
 
         async def _produce() -> None:
-            try:
-                final = await self._chat_orchestrator.run(
-                    user_input=user_input,
-                    session_id=session_id,
-                    callbacks=active_callbacks,
-                    generate_walkthrough=generate_walkthrough,
-                    emitter=emitter,
-                )
-                emitter.final = final
-            except asyncio.CancelledError:
-                # Emit a clean DONE so the consumer sees normal termination
-                # instead of a propagated CancelledError crash.
+            async with self._session_scope(session_id):
                 try:
-                    emitter.emit(StreamEvent.create(
-                        StreamEventType.DONE, {"content": emitter.final or "", "cancelled": True}
-                    ))
-                except Exception:
-                    pass
-                if emitter.final is None:
-                    emitter.final = ""
-            except Exception as e:  # isolate unexpected producer errors
-                try:
-                    emitter.emit(StreamEvent.create(
-                        StreamEventType.ERROR, {"message": str(e), "recoverable": False}
-                    ))
-                except Exception:
-                    pass
-                emitter.final = f"Error during execution: {e}"
-            finally:
-                emitter.close()
+                    self.execution_log = []
+                    self.execution_log.append(f"Agent Started Task. User Request: {str(user_input)[:200]}")
+                    enriched_input = await self.input_enricher.enrich_async(user_input)
+                    final = await self._orchestrator_for_session(session_id).run(
+                        user_input=enriched_input,
+                        session_id=session_id,
+                        callbacks=active_callbacks,
+                        emitter=emitter,
+                    )
+                    emitter.final = final
+                except asyncio.CancelledError:
+                    try:
+                        emitter.emit(StreamEvent.create(
+                            StreamEventType.DONE, {"content": emitter.final or "", "cancelled": True}
+                        ))
+                    except Exception:
+                        pass
+                    if emitter.final is None:
+                        emitter.final = ""
+                except Exception as e:  # isolate unexpected producer errors
+                    try:
+                        emitter.emit(StreamEvent.create(
+                            StreamEventType.ERROR, {"message": str(e), "recoverable": False}
+                        ))
+                    except Exception:
+                        pass
+                    emitter.final = f"Error during execution: {e}"
+                finally:
+                    try:
+                        await self._persist_session_async(session_id)
+                    except Exception as _persist_err:
+                        logger.debug(f"[Agent] stream_run persistence failed: {_persist_err}")
+                    finally:
+                        emitter.close()
 
         task = asyncio.ensure_future(_produce())
         return AgentRunResult(emitter, task, self)
+
+    async def astream(
+        self,
+        user_input: Union[str, List[Dict[str, Any]]],
+        session_id: str = None,
+        **kwargs,
+    ) -> "AgentRunResult":
+        """Canonical LangChain-style alias for :meth:`stream_run`."""
+        return await self.stream_run(user_input, session_id=session_id, **kwargs)
 
     async def stream(
         self,
@@ -1648,31 +1992,6 @@ Available skills:
             "Use `async for ev in agent.stream(...)` instead."
         )
 
-    # === Walkthrough Generation ===
-    
-    async def _generate_walkthrough_summary(self, session_id: str, active_callbacks: dict, stream: bool = False) -> str:
-        if not self.execution_log:
-            return ""
-        execution_records = "\n".join(self.execution_log)
-        walkthrough_prompt = (
-            "Task execution is complete! Please review your execution details below and generate a 'Walkthrough Summary'.\n\n"
-            f"Execution Records:\n{execution_records}"
-        )
-        session = self.get_session(session_id)
-        session.add_message({"role": "user", "content": walkthrough_prompt})
-        try:
-            _walk_ctx, _walk_msgs = await self.context_engine.prepare_messages(session.messages, session_id=session_id)
-            response = await self.gateway.chat(_walk_msgs, tools=None)
-            from logicore.gateway.gateway import NormalizedMessage
-            if isinstance(response, NormalizedMessage):
-                content = response.content
-            else:
-                content = getattr(response, 'content', str(response))
-            session.add_message({"role": "assistant", "content": content})
-            return content
-        except Exception as e:
-            return f"Walkthrough unavailable. error={e}"
-
     # === Approval Control ===
     
     def set_auto_approve_all(self, enabled: bool = True):
@@ -1692,11 +2011,13 @@ Available skills:
     def set_allow_tools(self, tools: set) -> None:
         """Pre-authorise specific tools so they skip the approval check.
 
-        When the agent runs a child process (e.g. via ``bash``), the
-        child's Agent picks up the same allow-list via
-        ``LOGICORE_ALLOW_TOOLS`` env var, so those tools execute without
-        prompting — solving the deadlock where a child script's tool
-        calls hang waiting for approval that never comes.
+        Instance-local only (``os.environ`` is never mutated). When the
+        agent runs a child process (e.g. via ``bash``), the allow-list is
+        propagated into that subprocess's scoped env dict (built from the
+        active ToolContext), so the child's Agent picks up the same
+        allow-list and its tools execute without prompting — solving the
+        deadlock where a child script's tool calls hang waiting for
+        approval that never comes.
 
         Args:
             tools: Set of tool names to pre-authorise (e.g.
@@ -1706,13 +2027,13 @@ Available skills:
 
     # === Tool Approval ===
     
-    def _requires_approval(self, name: str) -> bool:
-        return self.tool_executor.requires_approval(name)
+    def _requires_approval(self, name: str, args: Optional[Dict[str, Any]] = None, session_id: Optional[str] = None) -> bool:
+        return self.tool_executor.requires_approval(name, args=args, session_id=session_id)
 
     # === Execution Summary ===
     
-    def get_execution_summary(self) -> List[str]:
-        return self.execution_log
+    def get_execution_summary(self, session_id: Optional[str] = None) -> List[str]:
+        return self._execution_logs.get(session_id, []) if session_id is not None else self.execution_log
     
     def print_execution_summary(self) -> str:
         if not self.execution_log:
@@ -1748,7 +2069,7 @@ Available skills:
         files_modified = set()
         for log in self.execution_log:
             log_lower = log.lower()
-            if "create_file" in log_lower or "created file" in log_lower:
+            if "write_file" in log_lower or "created file" in log_lower:
                 # Try to extract file path
                 for part in log.split():
                     if part.endswith(('.py', '.js', '.ts', '.txt', '.md', '.json', '.html', '.css')):
@@ -1792,3 +2113,12 @@ Available skills:
                 self._storage.close(drain_timeout=2.0)
             except Exception:
                 pass
+        # Persistent memory plugins: flush buffered deltas (crash-safe outbox)
+        # and stop their daemon workers. Off-loop: close() may drain briefly.
+        for _plugin in list(getattr(self, "_plugins", []) or []):
+            try:
+                await asyncio.to_thread(_plugin.close)
+            except Exception:
+                pass
+        self._plugins = []
+        self._memory = None

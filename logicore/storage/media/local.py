@@ -1,58 +1,33 @@
 """
 Local filesystem media backend.
 
-Stores binary file bytes at: ~/.logicore/assets/{session_id}/{file_id}.{ext}
+Stores binary file bytes at: {root}/{session_id}/{file_id}.{ext}
 """
 
 from __future__ import annotations
 
-import hashlib
+import os
 from pathlib import Path
 from typing import Optional
 
 from .base import MediaBackend, MediaInfo
-
-
-def _guess_extension(mime: str) -> str:
-    """Map MIME type to file extension."""
-    mime_map = {
-        "image/png": ".png",
-        "image/jpeg": ".jpg",
-        "image/gif": ".gif",
-        "image/webp": ".webp",
-        "image/svg+xml": ".svg",
-        "application/pdf": ".pdf",
-        "text/plain": ".txt",
-        "text/csv": ".csv",
-        "application/json": ".json",
-        "text/markdown": ".md",
-        "text/html": ".html",
-        "text/css": ".css",
-        "text/javascript": ".js",
-        "application/zip": ".zip",
-        "application/octet-stream": ".bin",
-    }
-    return mime_map.get(mime, ".bin")
-
-
-def _sha256(data: bytes) -> str:
-    """Compute SHA256 hash of data."""
-    return hashlib.sha256(data).hexdigest()
+from ..utils import guess_extension, resolve_under_root, sha256_bytes, validate_identifier
 
 
 class LocalMediaBackend(MediaBackend):
-    """Local filesystem implementation of media storage."""
+    """Local filesystem implementation of media storage (traversal-safe)."""
 
     def __init__(self, root: str | Path):
-        self.root = Path(root)
+        self.root = Path(os.path.expanduser(str(root)))
 
     def initialize(self) -> None:
         """Create the media root directory."""
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _session_dir(self, session_id: str) -> Path:
-        """Get the directory for a session's media files."""
-        return self.root / session_id
+        """Get the validated directory for a session's media files."""
+        sid = validate_identifier(session_id, "session_id")
+        return resolve_under_root(self.root, sid)
 
     def put(
         self,
@@ -61,55 +36,63 @@ class LocalMediaBackend(MediaBackend):
         data: bytes,
         mime: str = "application/octet-stream",
     ) -> MediaInfo:
-        """Store a file and return its metadata."""
-        session_dir = self._session_dir(session_id)
-        session_dir.mkdir(parents=True, exist_ok=True)
+        """Store a file atomically and return its metadata."""
+        sid = validate_identifier(session_id, "session_id")
+        fid = validate_identifier(file_id, "file_id")
+        ext = guess_extension(mime)
+        filename = f"{fid}{ext}"
+        rel_path = f"{sid}/{filename}"
+        file_path = resolve_under_root(self.root, rel_path)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
 
-        ext = _guess_extension(mime)
-        filename = f"{file_id}{ext}"
-        file_path = session_dir / filename
-
-        with open(file_path, "wb") as f:
+        tmp_path = file_path.with_name(f".{file_path.name}.tmp")
+        with open(tmp_path, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, file_path)
 
-        rel_path = f"{session_id}/{filename}"
         return MediaInfo(
-            file_id=file_id,
+            file_id=fid,
             path=rel_path,
             mime=mime,
-            sha256=_sha256(data),
+            sha256=sha256_bytes(data),
             size=len(data),
         )
 
     def get(self, path: str) -> Optional[bytes]:
-        """Retrieve file contents by path."""
-        full_path = self.root / path
-        if not full_path.exists():
+        """Retrieve file contents by validated relative path."""
+        full_path = resolve_under_root(self.root, path)
+        if not full_path.exists() or full_path.is_symlink():
             return None
-
         with open(full_path, "rb") as f:
             return f.read()
 
     def delete(self, path: str) -> bool:
-        """Delete a file by path."""
-        full_path = self.root / path
+        """Delete a file by validated relative path."""
+        full_path = resolve_under_root(self.root, path)
         if not full_path.exists():
             return False
-
         full_path.unlink()
         return True
 
     def exists(self, path: str) -> bool:
-        """Check if a file exists."""
-        return (self.root / path).exists()
+        """Check if a file exists within root."""
+        try:
+            full_path = resolve_under_root(self.root, path)
+        except ValueError:
+            return False
+        return full_path.exists() and not full_path.is_symlink()
 
     def get_path(self, session_id: str, file_id: str) -> Path:
-        """Get the full filesystem path for a file ( searches for any extension)."""
-        session_dir = self._session_dir(session_id)
+        """Get the full filesystem path for a file (searches for any extension)."""
+        sid = validate_identifier(session_id, "session_id")
+        fid = validate_identifier(file_id, "file_id")
+        session_dir = resolve_under_root(self.root, sid)
         if not session_dir.exists():
-            return session_dir / f"{file_id}.bin"
+            return session_dir / f"{fid}.bin"
 
         for f in session_dir.iterdir():
-            if f.stem == file_id:
+            if f.stem == fid and not f.is_symlink():
                 return f
-        return session_dir / f"{file_id}.bin"
+        return session_dir / f"{fid}.bin"

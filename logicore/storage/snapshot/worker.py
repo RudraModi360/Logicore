@@ -271,12 +271,8 @@ class SnapshotWorker:
 
         telemetry = self._db.load_telemetry(session_id) or {}
 
-        # Load session metadata
-        sessions = self._db.list_sessions(limit=10000)
-        meta = next(
-            (s for s in sessions if s["session_id"] == session_id),
-            {},
-        )
+        # Load session metadata (indexed single-row lookup)
+        meta = self._db.get_session(session_id) or {}
 
         # Build typed manifest
         manifest = SessionManifest(

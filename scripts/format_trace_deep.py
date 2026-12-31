@@ -9,6 +9,7 @@ Usage:
     python scripts/format_trace_deep.py --all
 """
 import argparse
+import ast
 import glob
 import json
 import os
@@ -25,7 +26,7 @@ def _parse_tool_call_string(tc_str: str) -> Dict:
     args = {}
     if m2:
         try:
-            args = eval(m2.group(1), {"__builtins__": {}})  # safe: only literals
+            args = ast.literal_eval(m2.group(1))
         except Exception:
             args = {"raw": m2.group(1)}
     return {"name": name, "arguments": args}

@@ -57,6 +57,11 @@ def set_current_emitter(emitter: Optional["StreamEmitter"]) -> contextvars.Token
     return _current_emitter.set(emitter)
 
 
+def reset_current_emitter(token: contextvars.Token) -> None:
+    """Restore the previous emitter using the token returned by set_current_emitter()."""
+    _current_emitter.reset(token)
+
+
 class StreamEventType(str, Enum):
     """Discriminated union of stream event types (string-valued for JSON/SSE)."""
 
@@ -71,7 +76,6 @@ class StreamEventType(str, Enum):
     TOOL_OUTPUT = "tool_output"
     ERROR = "error"
     USAGE = "usage"
-    WALKTHROUGH = "walkthrough"
     DONE = "done"
     # Emitted while a provider stream is idle (model thinking, no chunks yet)
     # so consumers can distinguish "quiet" from "dead".
@@ -160,4 +164,10 @@ class StreamEvent:
         return self.to_json()
 
 
-__all__ = ["StreamEventType", "StreamEvent"]
+__all__ = [
+    "StreamEventType",
+    "StreamEvent",
+    "get_current_emitter",
+    "set_current_emitter",
+    "reset_current_emitter",
+]

@@ -1,14 +1,9 @@
 """Simple interactive chatbot — using SmartAgent with live streaming."""
 import asyncio
-import json
 import os
 
 from logicore import SmartAgent
-from logicore.stream.events import StreamEventType
-from logicore.utils.colors import (
-    colored, error, tool_call, tool_result,
-    DIM, RESET, GRAY, BLUE,
-)
+from logicore.stream import make_console_stream_handler
 try:
     from session_trace import SessionTracer
 except ImportError:
@@ -53,48 +48,7 @@ So you have to go over browser and then you have to collect what so ever you fou
 - End with a "Sources:" line listing every URL used.
 """
 
-def make_stream_handler():
-    in_thinking = [False]
 
-    def on_event(ev):
-        if ev.type == StreamEventType.TOKEN:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.REASONING:
-            if not in_thinking[0]:
-                print(GRAY, end="", flush=True)
-                in_thinking[0] = True
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_START:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            name = ev.data.get("name", "?")
-            args = ev.data.get("args", {})
-            print(f"\n{tool_call(name)}({json.dumps(args)[:100]})", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_END:
-            preview = str(ev.data.get("preview", ""))[:120]
-            print(f" {tool_result(ev.data.get('success'), preview)}", flush=True)
-        elif ev.type == StreamEventType.TOOL_OUTPUT:
-            stream = ev.data.get("stream", "stdout")
-            line = ev.data.get("line", "")
-            if stream == "stderr":
-                print(f"{DIM}[stderr]{RESET} {line}", flush=True)
-            else:
-                print(line, flush=True)
-        elif ev.type == StreamEventType.ERROR:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(f"\n{error('[error]')} {ev.data.get('message')}", flush=True)
-        elif ev.type == StreamEventType.DONE:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-
-    return on_event
 
 
 async def main():
@@ -107,7 +61,7 @@ async def main():
     )
     agent.set_auto_approve_all(True)
     session_id = "leadgen-research"
-    on_event = make_stream_handler()
+    on_event = make_console_stream_handler()
     tracer = SessionTracer(agent)
     if tracer.enabled and tracer.path:
         print(f"Session trace: {tracer.path}")

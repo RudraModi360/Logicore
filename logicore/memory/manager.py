@@ -1,69 +1,51 @@
 """
-Memory context injection integration.
+Legacy MemoryManager — DEPRECATED shim over PersistentMemory (v2).
 
-Integrates memory retrieval and extraction into the agent's context engine,
-providing automatic memory surfacing and extraction.
+There is exactly one memory engine in the codebase now: ``PersistentMemory``.
+This shim preserves the old public surface (``inject_context``,
+``submit_for_extraction``, ``start``/``stop``, the global singleton) so old
+scripts keep working, but emits ``DeprecationWarning`` and delegates to the
+v2 plugin. Notably, ``inject_context`` no longer makes ANY LLM calls — it
+does a local lexical read, matching the v2 pull-first read path.
+
+New code should use::
+
+    from logicore.memory import PersistentMemory, PersistentMemoryConfig
+    agent = Agent(...).use(PersistentMemory(PersistentMemoryConfig(scope="hybrid")))
 """
 
-import os
-import asyncio
-from typing import Dict, Any, List, Optional, Callable
-from datetime import datetime
-import logging
+from __future__ import annotations
 
-from logicore.config import settings
-from logicore.config.env import _raw
-from logicore.memory.types import MemoryMetadata
-from logicore.memory.storage import MemoryStore
-from logicore.memory.retrieval.retriever import MemoryRetriever
-from logicore.memory.extraction.worker import ExtractionWorker
+import logging
+import warnings
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-# Default global memory path (resolved through logicore.config).
-DEFAULT_MEMORY_DIR = os.path.join(os.path.expanduser("~"), ".logicore", "memory")
+from logicore.memory.config import PersistentMemoryConfig, resolve_memory_dir
+from logicore.memory.plugin import PersistentMemory
 
-# Environment variable for custom memory path
+__all__ = [
+    "MemoryManager",
+    "get_memory_manager",
+    "reset_memory_manager",
+    "resolve_memory_dir",
+    "DEFAULT_MEMORY_DIR",
+    "MEMORY_DIR_ENV_VAR",
+]
+
+DEFAULT_MEMORY_DIR = resolve_memory_dir()
 MEMORY_DIR_ENV_VAR = "LOGICORE_MEMORY_DIR"
 
-
-def resolve_memory_dir(custom_path: Optional[str] = None) -> str:
-    """
-    Resolve the memory directory path.
-
-    Priority:
-    1. Custom path (explicit parameter)
-    2. Environment variable (LOGICORE_MEMORY_DIR)
-    3. Centralized config default (settings.paths.memory_dir → ~/.logicore/memory)
-
-    Args:
-        custom_path: Optional custom path to memory directory
-
-    Returns:
-        Resolved memory directory path
-    """
-    # 1. Explicit custom path
-    if custom_path:
-        return custom_path
-
-    # 2. Environment variable (explicit override over the config default)
-    env_path = _raw(MEMORY_DIR_ENV_VAR)
-    if env_path:
-        return env_path
-
-    # 3. Centralized config default
-    return str(settings.paths.memory_dir)
+_DEPRECATION = (
+    "MemoryManager is deprecated; use PersistentMemory via "
+    "Agent(provider=..., memory=PersistentMemory(...)) or agent.use(PersistentMemory(...))."
+)
 
 
 class MemoryManager:
-    """
-    Central manager for memory subsystem.
-    
-    Coordinates storage, retrieval, extraction, and context injection.
-    Memory is stored globally at ~/.logicore/memory/ by default,
-    making it available across all sessions.
-    """
-    
+    """Thin deprecated wrapper delegating to :class:`PersistentMemory`."""
+
     def __init__(
         self,
         memory_dir: Optional[str] = None,
@@ -75,244 +57,111 @@ class MemoryManager:
         transcript_window: int = 20,
         persistence_path: Optional[str] = None,
     ):
-        """
-        Initialize the memory manager.
-
-        Args:
-            memory_dir: Path to memory directory. If None, uses global default.
-                        Can also be set via LOGICORE_MEMORY_DIR env var.
-            llm_provider: LLM provider for extraction. May be a provider
-                *instance*, or a provider *name* string (e.g. "ollama").
-                When a name is given, `llm_model` selects the model to use
-                for memory tasks (independent of the main chat model).
-            llm_model: Optional model name for the memory LLM. Allows using a
-                different/cheaper model for extraction & retrieval than the
-                main agent.
-            debug: Enable debug logging
-            enabled: Whether memory is enabled
-            throttle_interval: Seconds between background extractions
-            transcript_window: Max recent messages sent to the extraction LLM
-            persistence_path: Where to persist the pending extraction queue
-        """
+        warnings.warn(_DEPRECATION, DeprecationWarning, stacklevel=2)
         self.enabled = enabled
         self.debug = debug
-
-        # Resolve memory directory
         self.memory_dir = resolve_memory_dir(memory_dir)
-
-        if self.debug:
-            logger.debug(f"[MemoryManager] Memory directory: {self.memory_dir}")
-
-        if not enabled:
-            self.store = None
-            self.retriever = None
-            self.worker = None
-            self._llm_provider = None
-            return
-
-        self.store = MemoryStore(self.memory_dir, debug=debug)
-
-        # Resolve the provider (instance or name + model)
-        self._llm_provider = self._resolve_provider(llm_provider, llm_model)
-
-        self.retriever = MemoryRetriever(
-            self.store, debug=debug, llm_provider=self._llm_provider
+        self._has_provider = llm_provider is not None
+        self._llm_provider = llm_provider if not isinstance(llm_provider, str) else None
+        config = PersistentMemoryConfig(
+            scope="global",
+            global_dir=self.memory_dir,
+            worker_provider=llm_provider,
+            worker_model=llm_model,
+            enabled=enabled,
+            debug=debug,
+            max_delta_messages=max(1, int(transcript_window)),
         )
+        self._plugin = PersistentMemory(config=config)
 
-        # Initialize extraction worker if LLM provider is available
-        self.worker = None
-        if self._llm_provider:
-            self.worker = ExtractionWorker(
-                memory_store=self.store,
-                llm_provider=self._llm_provider,
-                debug=debug,
-                on_extract=self._on_extraction_complete,
-                throttle_interval=throttle_interval,
-                transcript_window=transcript_window,
-                persistence_path=persistence_path,
-            )
+    # -- compat attributes (old code reached manager.store / .worker / .retriever)
+    @property
+    def store(self):
+        return self._plugin.store
 
-    @staticmethod
-    def _resolve_provider(llm_provider: Any, llm_model: Optional[str]) -> Any:
-        """
-        Resolve the LLM provider for memory tasks.
+    @property
+    def worker(self):
+        return self._plugin.worker
 
-        Accepts either an already-constructed provider instance, or a
-        provider name string. In the latter case a provider is created via
-        the factory, optionally with a dedicated model name.
-        """
-        if llm_provider is None:
-            return None
-        # Already an instance
-        if not isinstance(llm_provider, str):
-            return llm_provider
-        # Provider name -> create instance (with optional dedicated model)
-        try:
-            from logicore.providers.factory import create_provider
-            return create_provider(llm_provider, model=llm_model)
-        except Exception as e:
-            logger.warning(
-                f"[MemoryManager] Failed to create provider '{llm_provider}': {e}"
-            )
-            return None
-    
+    @property
+    def retriever(self):
+        return self._plugin.reader
+
+    @property
+    def plugin(self) -> PersistentMemory:
+        return self._plugin
+
+    # -- lifecycle (old async surface)
     async def start(self) -> None:
-        """Start the memory manager (extraction worker)."""
-        if not self.enabled or not self.worker:
-            return
-        
-        await self.worker.start()
-    
+        self._plugin.start_worker()
+
     async def stop(self) -> None:
-        """Stop the memory manager."""
-        if not self.enabled or not self.worker:
-            return
-        
-        await self.worker.stop()
-    
+        try:
+            self._plugin.flush(drain=True)
+        finally:
+            self._plugin.stop_worker()
+
+    def flush(self) -> bool:
+        return self._plugin.flush(drain=True)
+
+    # -- prompt section (v1 dumped MEMORY.md; v2 returns the frozen bounded index)
     def get_memory_prompt_section(self) -> str:
-        """
-        Get memory instructions for system prompt.
-        
-        Returns:
-            Memory section for system prompt
-        """
-        if not self.enabled or not self.store:
+        if not self.enabled:
             return ""
-        
-        index_content = self.store.read_index()
-        
-        return f"""
-## Persistent Memory
+        self._plugin.ensure_started()
+        index = self._plugin.frozen_index_text()
+        if not index:
+            return ""
+        return f"## Persistent Memory\n\n{index}"
 
-You have access to persistent memory that persists across sessions.
-Memory is stored at: {self.memory_dir}
-
-MEMORY TYPES:
-- user: User's role, goals, responsibilities (identity)
-- feedback: Corrections and confirmations (preferences)
-- project: Ongoing work not derivable from code (knowledge)
-- reference: Pointers to external systems (knowledge)
-- domain: Domain-specific knowledge
-- additional_learning: Insights, patterns discovered
-
-REMEMBER:
-- Only save genuinely useful information
-- Do not duplicate existing memories
-- Use appropriate importance and stability levels
-- Include relevant tags
-
-ACCESS MEMORY:
-- Memories are automatically surfaced based on relevance
-- Use the memory tools to explicitly save important information
-
-EXISTING MEMORY INDEX:
-{index_content if index_content else "No memories yet."}
-"""
-    
+    # -- context injection: local lexical read only, ZERO LLM calls
     async def inject_context(
         self,
         messages: List[Dict[str, Any]],
         user_input: str,
-        use_llm_selection: bool = False,
+        use_llm_selection: bool = False,  # ignored: v2 never selects via LLM
     ) -> List[Dict[str, Any]]:
-        """
-        Inject relevant memories into message context.
-
-        Args:
-            messages: Current message list
-            user_input: Current user input
-            use_llm_selection: Use LLM-based final selection for high-stakes
-                queries (recall/question intent)
-
-        Returns:
-            Modified messages with memory context injected
-        """
-        if not self.enabled or not self.retriever:
+        if not self.enabled:
             return messages
-
-        # Retrieve relevant memories (LLM-aware async path)
-        memories = await self.retriever.aretrieve(
-            user_input, use_llm_selection=use_llm_selection
-        )
-
-        if not memories:
+        self._plugin.ensure_started()
+        result = self._plugin.read_memory(query=user_input, include_archive=True)
+        if not result.get("found"):
             return messages
-        
-        # Format for injection
-        injection = self.retriever.format_for_injection(memories)
-        
-        if not injection:
-            return messages
-        
-        # Inject as system reminder before user message
+        lines = ["## Relevant Memories (local lexical match; call read_memory(id) for full text)"]
+        for item in result["results"]:
+            lines.append(f"- [{item['id']}] {item.get('title') or ''}: {item.get('snippet') or ''}")
         injection_msg = {
             "role": "system",
-            "content": f"<system-reminder>\n{injection}\n</system-reminder>",
+            "content": "<system-reminder>\n" + "\n".join(lines) + "\n</system-reminder>",
         }
-        
-        # Find the last user message and inject before it
         insert_idx = len(messages)
         for i in range(len(messages) - 1, -1, -1):
             if messages[i].get("role") == "user":
                 insert_idx = i
                 break
-        
         messages.insert(insert_idx, injection_msg)
-        
         return messages
-    
+
     async def submit_for_extraction(
         self,
         conversation: List[Dict[str, Any]],
         session_id: str = "default",
     ) -> None:
-        """
-        Submit conversation for background extraction.
-        
-        Args:
-            conversation: Conversation messages
-            session_id: Session identifier
-        """
-        if not self.enabled or not self.worker:
+        if not self.enabled or not self._has_provider:
             return
-        
-        await self.worker.submit_conversation(conversation, session_id)
-    
-    def _on_extraction_complete(self, memories: List[MemoryMetadata]) -> None:
-        """Callback after successful extraction."""
-        if self.debug:
-            logger.debug(
-                f"[MemoryManager] Extraction complete: {len(memories)} memories"
-            )
-    
+        self._plugin.enqueue_delta(conversation, session_id=session_id)
+
     def reset_session(self) -> None:
-        """Reset session state (e.g., after compact)."""
-        if self.retriever:
-            self.retriever.reset_session()
-    
+        self._plugin.reset_session()
+
     def get_stats(self) -> Dict[str, Any]:
-        """Get memory manager statistics."""
-        stats = {
-            "enabled": self.enabled,
-            "memory_dir": self.memory_dir,
-        }
-        
-        if self.enabled:
-            if self.store:
-                headers = self.store.scan_memory_files()
-                stats["memory_count"] = len(headers)
-            
-            if self.retriever:
-                stats["retrieval"] = self.retriever.get_stats()
-            
-            if self.worker:
-                stats["extraction"] = self.worker.get_stats()
-        
+        stats = self._plugin.stats()
+        stats["memory_dir"] = self.memory_dir
+        stats["deprecated"] = True
         return stats
 
 
-# Global memory manager instance
+# Global memory manager instance (legacy singleton semantics preserved)
 _global_manager: Optional[MemoryManager] = None
 
 
@@ -326,31 +175,8 @@ def get_memory_manager(
     transcript_window: int = 20,
     persistence_path: Optional[str] = None,
 ) -> MemoryManager:
-    """
-    Get or create the global memory manager.
-
-    Memory is stored globally at ~/.logicore/memory/ by default,
-    making it available across all sessions.
-
-    Can be customized via:
-    - memory_dir parameter
-    - LOGICORE_MEMORY_DIR environment variable
-
-    Args:
-        memory_dir: Optional custom path to memory directory
-        llm_provider: LLM provider for extraction (instance or name)
-        llm_model: Optional dedicated model for memory tasks
-        debug: Enable debug logging
-        enabled: Whether memory is enabled
-        throttle_interval: Seconds between background extractions
-        transcript_window: Max recent messages sent to extraction LLM
-        persistence_path: Where to persist the pending extraction queue
-
-    Returns:
-        MemoryManager instance
-    """
+    """Get or create the (deprecated) global MemoryManager shim."""
     global _global_manager
-
     if _global_manager is None:
         _global_manager = MemoryManager(
             memory_dir=memory_dir,
@@ -362,11 +188,15 @@ def get_memory_manager(
             transcript_window=transcript_window,
             persistence_path=persistence_path,
         )
-
     return _global_manager
 
 
 def reset_memory_manager() -> None:
-    """Reset the global memory manager."""
+    """Reset the global shim instance (stops its daemon worker)."""
     global _global_manager
+    if _global_manager is not None:
+        try:
+            _global_manager._plugin.close()
+        except Exception as exc:
+            logger.debug("[memory-manager] close during reset failed: %s", exc)
     _global_manager = None

@@ -48,13 +48,12 @@ class DocumentHandlerRegistry:
         if handler_cls:
             return handler_cls(file_path)
             
-        # Fallback for text-like files not explicitly listed? 
-        # Maybe safer to return TextHandler for unknown types if they look like text?
-        # For now, strictly follow registry or default to TextHandler if we want "general purpose".
-        # Let's default to TextHandler but maybe warn.
-        
-        # Actually, let's just default to TextHandler. It handles read errors gracefully-ish.
-        return TextHandler(file_path)
+        # Explicitly reject unknown extensions instead of silently reading
+        # arbitrary binary/system files via TextHandler.
+        _EXTRA_TEXT_EXTS = {".yaml", ".yml", ".toml", ".ini", ".cfg", ".rst", ".log", ".ts", ".tsx", ".jsx", ".sh", ".sql"}
+        if ext in _EXTRA_TEXT_EXTS:
+            return TextHandler(file_path)
+        raise ValueError(f"Unsupported document extension '{ext or '<none>'}' for {file_path}")
 
 def get_handler(file_path: str) -> BaseDocumentHandler:
     """Convenience function to get a handler instance."""

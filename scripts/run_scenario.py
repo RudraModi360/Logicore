@@ -17,24 +17,7 @@ def _safe_print(text: str) -> str:
     return text.encode("cp1252", errors="replace").decode("cp1252")
 
 
-def make_stream_handler():
-    from logicore.stream.events import StreamEventType
 
-    def on_event(ev):
-        if ev.type == StreamEventType.TOOL_CALL_START:
-            name = ev.data.get("name", "?")
-            args = ev.data.get("args", {})
-            print(_safe_print(f"\n[tool] {name}({json.dumps(args)[:120]})"), flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_END:
-            ok = ev.data.get("success")
-            preview = str(ev.data.get("preview", ""))[:100]
-            print(_safe_print(f"[tool -> {'ok' if ok else 'fail'}] {preview}"), flush=True)
-        elif ev.type == StreamEventType.ERROR:
-            print(_safe_print(f"\n[error] {ev.data.get('message')}"), flush=True)
-        elif ev.type == StreamEventType.TOKEN:
-            print(_safe_print(ev.data.get("delta", "")), end="", flush=True)
-
-    return on_event
 
 
 async def run_scenario(scenario: int, turns_file: str, max_iterations: int, model: str):
@@ -61,8 +44,17 @@ async def run_scenario(scenario: int, turns_file: str, max_iterations: int, mode
     tracer = SessionTracer(agent)
     print(f"Trace file: {tracer.path}", flush=True)
 
+    from logicore.stream import make_console_stream_handler
+
     session_id = f"scenario-{scenario}"
-    on_event = make_stream_handler()
+    on_event = make_console_stream_handler(
+        color=False,
+        args_chars=120,
+        preview_chars=100,
+        show_reasoning=False,
+        show_tool_output=False,
+        text_transform=_safe_print,
+    )
     results = []
 
     for i, prompt in enumerate(turns, 1):

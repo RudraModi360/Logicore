@@ -45,14 +45,9 @@ async def handle_chat(request):
         return web.Response(text="Missing 'message' parameter", status=400)
 
     agent = get_agent()
-    run_result = await agent.stream_run(message)
+    run_result = await agent.astream(message)
 
-    async def event_stream():
-        async for ev in run_result.stream_events():
-            yield as_sse(ev)
-        yield SSE_DONE
-
-    return web.StreamResponse(
+    response = web.StreamResponse(
         content_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -60,6 +55,14 @@ async def handle_chat(request):
             "X-Accel-Buffering": "no",
         },
     )
+    await response.prepare(request)
+    try:
+        async for frame in run_result.to_sse():
+            await response.write(frame.encode("utf-8"))
+    except (ConnectionResetError, asyncio.CancelledError):
+        run_result.cancel()
+    await response.write_eof()
+    return response
 
 
 async def handle_chat_page(request):

@@ -1,1 +1,0 @@
-"""Memory extraction subpackage."""

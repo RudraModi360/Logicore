@@ -14,6 +14,9 @@ from .base import (
     _dispatch_stream_reasoning,
     _dispatch_event,
     _convert_local_images_to_base64,
+    _strip_provider_specific_fields,
+    _serialize_tool_call_arguments,
+    _flush_deferred_tool_images,
     _normalize_openai_tool_calls,
     _accumulate_openai_stream_tool_calls,
     _queue_stream,
@@ -38,22 +41,58 @@ def _azure_supports_stream_options(provider) -> bool:
 class AzureGateway(ProviderGateway):
     """Gateway for Azure AI (OpenAI, Anthropic, Inference backends)."""
 
-    async def chat(self, messages, tools=None, max_tokens=None) -> NormalizedMessage:
+    async def chat(
+        self, messages, tools=None, max_tokens=None,
+        temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         model_type = getattr(self.provider, "model_type", "openai")
+        if model_type == "responses":
+            from .openai_gateway import OpenAIGateway
+            return await OpenAIGateway(self.provider).chat(
+                messages, tools, max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+            )
         if model_type == "anthropic":
-            return await self._chat_anthropic(messages, tools, max_tokens)
+            return await self._chat_anthropic(
+                messages, tools, max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+            )
         else:
-            return await self._chat_openai(messages, tools, max_tokens)
+            return await self._chat_openai(
+                messages, tools, max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+            )
 
-    async def chat_stream(self, messages, tools=None, on_token=None, on_event=None, max_tokens=None) -> NormalizedMessage:
+    async def chat_stream(
+        self, messages, tools=None, on_token=None, on_event=None, max_tokens=None,
+        temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         model_type = getattr(self.provider, "model_type", "openai")
+        if model_type == "responses":
+            from .openai_gateway import OpenAIGateway
+            return await OpenAIGateway(self.provider).chat_stream(
+                messages, tools, on_token, on_event, max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+            )
         if model_type == "anthropic":
-            return await self._chat_anthropic_stream(messages, tools, on_token, on_event, max_tokens)
+            return await self._chat_anthropic_stream(
+                messages, tools, on_token, on_event, max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+            )
         else:
-            return await self._chat_openai_stream(messages, tools, on_token, on_event, max_tokens)
+            return await self._chat_openai_stream(
+                messages, tools, on_token, on_event, max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+            )
 
-    async def _chat_openai(self, messages, tools=None, max_tokens=None) -> NormalizedMessage:
+    async def _chat_openai(
+        self, messages, tools=None, max_tokens=None,
+        *, temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         messages = _convert_local_images_to_base64(messages)
+        messages = _strip_provider_specific_fields(messages)
+        messages = _serialize_tool_call_arguments(messages)
+        messages = _flush_deferred_tool_images(messages)
         deployment = getattr(self.provider, "deployment_name", self.model_name)
         caps = _openai_compat_capabilities(self.provider)
         kwargs = {"model": deployment, "messages": messages}
@@ -63,35 +102,27 @@ class AzureGateway(ProviderGateway):
                 kwargs["tool_choice"] = "auto"
         if max_tokens:
             kwargs[caps["max_tokens_param"]] = max_tokens
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if reasoning_effort is not None and str(reasoning_effort).lower() not in ("", "default"):
+            kwargs["reasoning_effort"] = reasoning_effort
+        if stop:
+            kwargs["stop"] = stop
 
         if self.provider.client:
-            response = _create_with_param_retry(
+            response = await asyncio.to_thread(
+                _create_with_param_retry,
                 self.provider.client.chat.completions.create, kwargs,
                 provider=self.provider, model=deployment, label="azure chat",
             )
             msg = response.choices[0].message
             normalized_tool_calls = _normalize_openai_tool_calls(getattr(msg, "tool_calls", None))
             content = getattr(msg, "content", "") or ""
-            if not content and not normalized_tool_calls:
+            reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None) or None
+            if not content and not normalized_tool_calls and not reasoning:
                 raise ValueError("Azure OpenAI-compatible model returned empty response with no content or tool calls")
 
-            usage = None
-            if hasattr(response, "usage") and response.usage:
-                usage = {}
-                for attr in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    val = getattr(response.usage, attr, None)
-                    if val is not None:
-                        usage[attr] = val
-                details = getattr(response.usage, "prompt_tokens_details", None)
-                if details:
-                    pd = {}
-                    for dattr in ("cached_tokens", "cache_write_tokens", "reasoning_tokens"):
-                        dval = getattr(details, dattr, None)
-                        if dval is not None:
-                            pd[dattr] = dval
-                if pd:
-                    usage["prompt_tokens_details"] = pd
-
+            usage = _normalize_usage_obj(getattr(response, "usage", None))
             if usage:
                 _gateway_debug(self, f"chat usage: {usage}")
 
@@ -100,15 +131,27 @@ class AzureGateway(ProviderGateway):
                 content=content,
                 tool_calls=normalized_tool_calls,
                 usage=usage,
+                finish_reason=getattr(response.choices[0], "finish_reason", None)
+                or ("tool_calls" if normalized_tool_calls else "stop"),
+                reasoning=reasoning,
             )
         else:
-            return await self._chat_inference_http(messages, tools)
+            return await self._chat_inference_http(
+                messages, tools, max_tokens=max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+            )
 
-    async def _chat_openai_stream(self, messages, tools=None, on_token=None, on_event=None, max_tokens=None) -> NormalizedMessage:
+    async def _chat_openai_stream(
+        self, messages, tools=None, on_token=None, on_event=None, max_tokens=None,
+        *, temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         import queue
         import threading
         
         messages = _convert_local_images_to_base64(messages)
+        messages = _strip_provider_specific_fields(messages)
+        messages = _serialize_tool_call_arguments(messages)
+        messages = _flush_deferred_tool_images(messages)
         deployment = getattr(self.provider, "deployment_name", self.model_name)
         caps = _openai_compat_capabilities(self.provider)
         kwargs = {"model": deployment, "messages": messages, "stream": True}
@@ -120,6 +163,12 @@ class AzureGateway(ProviderGateway):
                 kwargs["tool_choice"] = "auto"
         if max_tokens:
             kwargs[caps["max_tokens_param"]] = max_tokens
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if reasoning_effort is not None and str(reasoning_effort).lower() not in ("", "default"):
+            kwargs["reasoning_effort"] = reasoning_effort
+        if stop:
+            kwargs["stop"] = stop
 
         # Use thread-based streaming for reliability (OpenAI SDK sync streaming blocks event loop)
         q = queue.Queue()
@@ -144,6 +193,7 @@ class AzureGateway(ProviderGateway):
         threading.Thread(target=worker, daemon=True).start()
 
         accumulated = ""
+        accumulated_reasoning = ""
         tool_call_chunks = {}
         finish_reason = None
         final_usage = None
@@ -161,6 +211,7 @@ class AzureGateway(ProviderGateway):
                 delta = chunk.choices[0].delta
 
                 if hasattr(delta, "reasoning_content") and delta.reasoning_content:
+                    accumulated_reasoning += delta.reasoning_content
                     await _dispatch_stream_reasoning(on_token, on_event, delta.reasoning_content)
 
                 if hasattr(delta, "content") and delta.content:
@@ -191,7 +242,7 @@ class AzureGateway(ProviderGateway):
                                 )
 
         tool_calls = _accumulate_openai_stream_tool_calls(tool_call_chunks)
-        if not accumulated and not tool_calls:
+        if not accumulated and not tool_calls and not accumulated_reasoning:
             raise ValueError("Azure OpenAI-compatible stream ended with no content or tool calls")
 
         usage = _normalize_usage_obj(final_usage)
@@ -205,9 +256,13 @@ class AzureGateway(ProviderGateway):
             tool_calls=tool_calls,
             usage=usage,
             finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"),
+            reasoning=accumulated_reasoning or None,
         )
 
-    async def _chat_inference_http(self, messages, tools=None) -> NormalizedMessage:
+    async def _chat_inference_http(
+        self, messages, tools=None, *,
+        max_tokens=None, temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         """Fallback raw-HTTP path for Azure Inference / MaaS."""
         import httpx
         ep = getattr(self.provider, "endpoint", "")
@@ -220,6 +275,14 @@ class AzureGateway(ProviderGateway):
         payload = {"messages": messages, "model": deployment}
         if tools:
             payload["tools"] = tools
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if reasoning_effort is not None and str(reasoning_effort).lower() not in ("", "default"):
+            payload["reasoning_effort"] = reasoning_effort
+        if stop:
+            payload["stop"] = stop
 
         async with httpx.AsyncClient() as client:
             resp = await client.post(url, headers=headers, json=payload, timeout=60)
@@ -233,30 +296,37 @@ class AzureGateway(ProviderGateway):
                     model=deployment,
                 )
             data = resp.json()
-            msg = data["choices"][0]["message"]
+            choice = data["choices"][0]
+            msg = choice["message"]
 
             tool_calls = _normalize_openai_tool_calls(msg.get("tool_calls"))
+            usage = _normalize_usage_obj(data.get("usage"))
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning") or None
 
-            usage = data.get("usage")
-            if usage and isinstance(usage, dict):
-                normalized_usage = {}
-                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    if key in usage:
-                        normalized_usage[key] = usage[key]
-                if "prompt_tokens_details" in usage:
-                    normalized_usage["prompt_tokens_details"] = usage["prompt_tokens_details"]
-                usage = normalized_usage if normalized_usage else None
+            return NormalizedMessage(
+                role="assistant",
+                content=msg.get("content", "") or "",
+                tool_calls=tool_calls,
+                usage=usage,
+                finish_reason=choice.get("finish_reason") or ("tool_calls" if tool_calls else "stop"),
+                reasoning=reasoning,
+            )
 
-            return NormalizedMessage(role="assistant", content=msg.get("content", ""), tool_calls=tool_calls, usage=usage)
-
-    async def _chat_anthropic(self, messages, tools=None, max_tokens=None) -> NormalizedMessage:
-        system_content, anthropic_msgs = self._format_for_anthropic(messages)
+    async def _chat_anthropic(
+        self, messages, tools=None, max_tokens=None,
+        *, temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
+        system_content, anthropic_msgs = await asyncio.to_thread(self._format_for_anthropic, messages)
         kwargs = {"model": getattr(self.provider, "deployment_name", self.model_name),
                   "messages": anthropic_msgs, "max_tokens": max_tokens or 4096}
         if system_content:
             kwargs["system"] = system_content
         if tools:
             kwargs["tools"] = self._format_tools_anthropic(tools)
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if stop:
+            kwargs["stop_sequences"] = stop
 
         loop = asyncio.get_event_loop()
         try:
@@ -296,11 +366,20 @@ class AzureGateway(ProviderGateway):
             if cw is not None:
                 usage["cache_creation_input_tokens"] = cw
 
-        return NormalizedMessage(role="assistant", content=content, tool_calls=tool_calls, usage=usage)
+        return NormalizedMessage(
+            role="assistant",
+            content=content,
+            tool_calls=tool_calls,
+            usage=usage,
+            finish_reason=getattr(response, "stop_reason", None) or ("tool_calls" if tool_calls else "stop"),
+        )
 
-    async def _chat_anthropic_stream(self, messages, tools=None, on_token=None, on_event=None, max_tokens=None) -> NormalizedMessage:
+    async def _chat_anthropic_stream(
+        self, messages, tools=None, on_token=None, on_event=None, max_tokens=None,
+        *, temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         import queue, threading
-        system_content, anthropic_msgs = self._format_for_anthropic(messages)
+        system_content, anthropic_msgs = await asyncio.to_thread(self._format_for_anthropic, messages)
         deployment = getattr(self.provider, "deployment_name", self.model_name)
 
         kwargs = {"model": deployment, "messages": anthropic_msgs, "max_tokens": max_tokens or 4096}
@@ -308,6 +387,10 @@ class AzureGateway(ProviderGateway):
             kwargs["system"] = system_content
         if tools:
             kwargs["tools"] = self._format_tools_anthropic(tools)
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if stop:
+            kwargs["stop_sequences"] = stop
 
         q = queue.Queue()
         final_message_holder = [None]
@@ -397,23 +480,32 @@ class AzureGateway(ProviderGateway):
         from logicore.providers.utils import extract_content
         import base64
 
-        system_content = None
-        anthropic_msgs = []
+        system_parts: List[Dict[str, Any]] = []
+        anthropic_msgs: List[Dict[str, Any]] = []
 
         for msg in messages:
-            if msg["role"] == "system":
-                content = msg["content"]
+            role = msg.get("role")
+            if role == "system":
+                content = msg.get("content", "")
                 if isinstance(content, str):
-                    system_content = [{"type": "text", "text": content}]
+                    if content:
+                        system_parts.append({"type": "text", "text": content})
                 elif isinstance(content, list):
-                    system_content = content
+                    system_parts.extend(content)
                 else:
-                    system_content = [{"type": "text", "text": str(content)}]
-            elif msg["role"] == "tool":
-                anthropic_msgs.append({
-                    "role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": msg["tool_call_id"], "content": msg["content"]}],
-                })
+                    system_parts.append({"type": "text", "text": str(content)})
+            elif role == "tool":
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": msg["tool_call_id"],
+                    "content": msg["content"],
+                }
+                if anthropic_msgs and anthropic_msgs[-1]["role"] == "user" and isinstance(anthropic_msgs[-1]["content"], list) and all(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in anthropic_msgs[-1]["content"]
+                ):
+                    anthropic_msgs[-1]["content"].append(block)
+                else:
+                    anthropic_msgs.append({"role": "user", "content": [block]})
             else:
                 raw = msg.get("content", "")
                 text, images = extract_content(raw)
@@ -425,8 +517,28 @@ class AzureGateway(ProviderGateway):
                     blocks.append({"type": "image", "source": {"type": "base64", "media_type": img.get("mime_type", "image/png"), "data": data}})
                 if text:
                     blocks.append({"type": "text", "text": text})
-                anthropic_msgs.append({"role": msg["role"], "content": blocks or ""})
+                if role == "assistant" and msg.get("tool_calls"):
+                    for tc in msg["tool_calls"]:
+                        fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+                        raw_args = fn.get("arguments", {})
+                        if isinstance(raw_args, str):
+                            try:
+                                parsed_args = json.loads(raw_args) if raw_args else {}
+                            except json.JSONDecodeError:
+                                parsed_args = {}
+                        elif isinstance(raw_args, dict):
+                            parsed_args = raw_args
+                        else:
+                            parsed_args = {}
+                        blocks.append({
+                            "type": "tool_use",
+                            "id": tc.get("id", ""),
+                            "name": fn.get("name", ""),
+                            "input": parsed_args,
+                        })
+                anthropic_msgs.append({"role": role, "content": blocks or ""})
 
+        system_content = system_parts if system_parts else None
         return system_content, anthropic_msgs
 
     def _format_tools_anthropic(self, tools):

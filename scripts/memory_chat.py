@@ -1,57 +1,8 @@
 """SmartAgent with persistent memory across sessions."""
 import asyncio
-import json
 from logicore import BasicAgent
 from logicore.memory.manager import MemoryManager
-from logicore.stream.events import StreamEventType
-from logicore.utils.colors import (
-    error, tool_call, tool_result,
-    DIM, RESET, GRAY,
-)
-
-
-def make_stream_handler():
-    in_thinking = [False]
-
-    def on_event(ev):
-        if ev.type == StreamEventType.TOKEN:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.REASONING:
-            if not in_thinking[0]:
-                print(GRAY, end="", flush=True)
-                in_thinking[0] = True
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_START:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            name = ev.data.get("name", "?")
-            args = ev.data.get("args", {})
-            print(f"\n{tool_call(name)}({json.dumps(args)[:100]})", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_END:
-            preview = str(ev.data.get("preview", ""))[:120]
-            print(f" {tool_result(ev.data.get('success'), preview)}", flush=True)
-        elif ev.type == StreamEventType.TOOL_OUTPUT:
-            stream = ev.data.get("stream", "stdout")
-            line = ev.data.get("line", "")
-            if stream == "stderr":
-                print(f"{DIM}[stderr]{RESET} {line}", flush=True)
-            else:
-                print(line, flush=True)
-        elif ev.type == StreamEventType.ERROR:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(f"\n{error('[error]')} {ev.data.get('message')}", flush=True)
-        elif ev.type == StreamEventType.DONE:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-
-    return on_event
+from logicore.stream import make_console_stream_handler
 
 
 async def main():
@@ -64,7 +15,7 @@ async def main():
     await memory.start()
 
     agent = BasicAgent(provider="ollama", model="gpt-oss:20b-cloud", debug=False)
-    on_event = make_stream_handler()
+    on_event = make_console_stream_handler()
 
     print("SmartAgent with memory ready. Type 'quit' to exit.\n")
 
@@ -86,13 +37,11 @@ async def main():
             messages + [{"role": "assistant", "content": resp}],
             session_id="default",
         )
-        if memory.worker:
-            await memory.worker._extraction_queue.join()
+        memory.flush()  # v2 daemon worker: bounded drain of pending extractions
         print("[Memory] Extraction complete.")
 
     print("[Memory] Flushing pending extractions...")
-    if memory.worker:
-        await memory.worker._extraction_queue.join()
+    memory.flush()
     await memory.stop()
     print("[Memory] Done.")
 

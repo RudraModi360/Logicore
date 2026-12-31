@@ -12,7 +12,7 @@ from logicore.tools.notes import NotesTool, NotesParams
 from logicore.agent.base import Agent
 from logicore.agent.variants.basic import BasicAgent
 from logicore.gateway.gateway import ProviderGateway, get_gateway_for_provider
-from logicore.session.manager import SessionManager, SessionStorage
+from logicore.storage import SqliteBackend, StorageManager
 from logicore.config.prompts import get_system_prompt
 from logicore.runtime.config import RuntimeConfig
 from logicore.providers.availability import ModelAvailabilityService
@@ -106,17 +106,17 @@ class TestAgentCreationAndToolLoading:
     def test_agent_creates_with_mock_provider(self):
         provider = self._make_mock_provider()
         with patch("logicore.gateway.gateway.get_gateway_for_provider") as mock_gw, \
-             patch("logicore.context_engine.token_estimator.get_model_context_window", return_value=128000):
+             patch("logicore.runtime.token_estimation.get_model_context_window", return_value=128000):
             mock_gw.return_value = MagicMock(spec=ProviderGateway)
-            agent = Agent(llm=provider)
+            agent = Agent(provider=provider)
             assert agent.provider is provider
 
     def test_agent_load_default_tools(self):
         provider = self._make_mock_provider()
         with patch("logicore.gateway.gateway.get_gateway_for_provider") as mock_gw, \
-             patch("logicore.context_engine.token_estimator.get_model_context_window", return_value=128000):
+             patch("logicore.runtime.token_estimation.get_model_context_window", return_value=128000):
             mock_gw.return_value = MagicMock(spec=ProviderGateway)
-            agent = Agent(llm=provider)
+            agent = Agent(provider=provider)
             agent.load_default_tools()
             assert agent.supports_tools is True
             assert len(agent.internal_tools) > 0
@@ -124,9 +124,9 @@ class TestAgentCreationAndToolLoading:
     def test_agent_tools_preset(self):
         provider = self._make_mock_provider()
         with patch("logicore.gateway.gateway.get_gateway_for_provider") as mock_gw, \
-             patch("logicore.context_engine.token_estimator.get_model_context_window", return_value=128000):
+             patch("logicore.runtime.token_estimation.get_model_context_window", return_value=128000):
             mock_gw.return_value = MagicMock(spec=ProviderGateway)
-            agent = Agent(llm=provider, tool_preset="lightweight")
+            agent = Agent(provider=provider, tool_preset="lightweight")
             assert agent.supports_tools is True
             tool_names = [
                 t.get("function", {}).get("name")
@@ -138,9 +138,9 @@ class TestAgentCreationAndToolLoading:
     def test_agent_disables_tools(self):
         provider = self._make_mock_provider()
         with patch("logicore.gateway.gateway.get_gateway_for_provider") as mock_gw, \
-             patch("logicore.context_engine.token_estimator.get_model_context_window", return_value=128000):
+             patch("logicore.runtime.token_estimation.get_model_context_window", return_value=128000):
             mock_gw.return_value = MagicMock(spec=ProviderGateway)
-            agent = Agent(llm=provider)
+            agent = Agent(provider=provider)
             agent.disable_tools("testing")
             assert agent.supports_tools is False
             assert len(agent.internal_tools) == 0
@@ -190,48 +190,41 @@ class TestSessionManagerCreateRetrieve:
     def test_session_manager_creates_and_retrieves(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "test_sessions.db")
-            storage = SessionStorage(db_path=db_path)
-            manager = SessionManager(storage=storage)
+            with StorageManager.from_backends(db=SqliteBackend(db_path)) as manager:
+                messages = [
+                    {"role": "system", "content": "You are helpful."},
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": "Hi there!"},
+                ]
+                manager.save_session("test-sess-1", messages, metadata={"title": "Test Session"})
 
-            messages = [
-                {"role": "system", "content": "You are helpful."},
-                {"role": "user", "content": "Hello"},
-                {"role": "assistant", "content": "Hi there!"},
-            ]
-            manager.save_session("test-sess-1", messages, metadata={"title": "Test Session"})
-
-            loaded = manager.load_session("test-sess-1")
-            assert len(loaded) == 3
-            assert loaded[1]["content"] == "Hello"
+                loaded = manager.load_session("test-sess-1")
+                assert len(loaded) == 3
+                assert loaded[1]["content"] == "Hello"
 
     def test_session_exists(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "test_sessions.db")
-            storage = SessionStorage(db_path=db_path)
-            manager = SessionManager(storage=storage)
-
-            assert not manager.session_exists("new-session")
-            manager.save_session("new-session", [{"role": "user", "content": "test"}])
-            assert manager.session_exists("new-session")
+            with StorageManager.from_backends(db=SqliteBackend(db_path)) as manager:
+                assert not manager.session_exists("new-session")
+                manager.save_session("new-session", [{"role": "user", "content": "test"}])
+                assert manager.session_exists("new-session")
 
     def test_session_delete(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "test_sessions.db")
-            storage = SessionStorage(db_path=db_path)
-            manager = SessionManager(storage=storage)
-
-            manager.save_session("del-session", [{"role": "user", "content": "test"}])
-            assert manager.session_exists("del-session")
-            manager.delete_session("del-session")
+            with StorageManager.from_backends(db=SqliteBackend(db_path)) as manager:
+                manager.save_session("del-session", [{"role": "user", "content": "test"}])
+                assert manager.session_exists("del-session")
+                assert manager.delete_session("del-session") is True
+                assert not manager.session_exists("del-session")
 
     def test_load_empty_session(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "test_sessions.db")
-            storage = SessionStorage(db_path=db_path)
-            manager = SessionManager(storage=storage)
-
-            loaded = manager.load_session("nonexistent")
-            assert loaded == []
+            with StorageManager.from_backends(db=SqliteBackend(db_path)) as manager:
+                loaded = manager.load_session("nonexistent")
+                assert loaded is None
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -268,8 +261,9 @@ class TestPromptGenerationForAllRoles:
         assert "MCP" in prompt or "Tool Discovery" in prompt
 
     def test_prompt_includes_tools_when_provided(self):
+        from logicore.config.prompts import build_modular_prompt
         tools = [{"function": {"name": "test_tool", "description": "A test tool", "parameters": {"type": "object", "properties": {}}}}]
-        prompt = get_system_prompt("gpt-4", role="general", tools=tools)
+        prompt = build_modular_prompt("general", model_name="gpt-4", tools=tools, include_tools_list=True)
         assert "test_tool" in prompt
 
 
@@ -381,7 +375,7 @@ class TestRuntimeConfigDefaults:
         config = RuntimeConfig()
         tc = config.telemetry
         assert isinstance(tc.enabled, bool)
-        assert tc.log_format in ("json", "text")
+        assert tc.enabled is True
 
     def test_to_dict_roundtrip(self):
         config = RuntimeConfig()

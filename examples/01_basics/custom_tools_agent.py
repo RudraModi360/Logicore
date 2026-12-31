@@ -116,7 +116,6 @@ def main():
     agent.set_callbacks(
         on_tool_start=lambda sid, name, args: print(f"  [tool:start] {name}({args})"),
         on_tool_end=lambda sid, name, res: print(f"  [tool:end]   {name} -> OK"),
-        on_token=lambda tok: print(tok, end="", flush=True),
     )
 
     print(f"Agent: {agent.name}")
@@ -131,8 +130,9 @@ def main():
         if not msg or msg.lower() in ("quit", "exit"):
             break
 
-        response = agent.chat_sync(msg)
-        print(f"\nBot: {response}\n")
+        print("Bot: ", end="", flush=True)
+        agent.stream_sync(msg, on_token=lambda tok: print(tok, end="", flush=True))
+        print("\n")
 
 
 if __name__ == "__main__":

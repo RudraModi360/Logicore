@@ -13,8 +13,8 @@ Run:
 from __future__ import annotations
 import argparse, csv, os, json
 from logicore import BasicAgent, tool
-from logicore.stream.events import StreamEventType
-from logicore.utils.colors import colored, error, success, tool_call, tool_result, thinking, info, DIM, RESET, GRAY, BLUE, GREEN, RED
+from logicore.stream import make_console_stream_handler
+from logicore.utils.colors import BLUE, colored
 from logicore.document import get_handler
 
 
@@ -58,57 +58,7 @@ def aggregate_csv(file_path: str, column: str) -> str:
     return json.dumps(stats, indent=2)
 
 
-# ── Streaming event handler ────────────────────────────────────────────────
 
-def make_stream_handler():
-    """Returns an on_event callback that prints streaming events nicely."""
-    in_thinking = [False]
-
-    def on_event(ev):
-        if ev.type == StreamEventType.TOKEN:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(ev.data.get("delta", ""), end="", flush=True)
-
-        elif ev.type == StreamEventType.REASONING:
-            if not in_thinking[0]:
-                print(GRAY, end="", flush=True)
-                in_thinking[0] = True
-            print(ev.data.get("delta", ""), end="", flush=True)
-
-        elif ev.type == StreamEventType.TOOL_CALL_START:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            name = ev.data.get("name", "?")
-            args = ev.data.get("args", {})
-            print(f"\n{tool_call(name)}({json.dumps(args)[:100]})", flush=True)
-
-        elif ev.type == StreamEventType.TOOL_CALL_END:
-            preview = str(ev.data.get("preview", ""))[:120]
-            print(f" {tool_result(ev.data.get('success'), preview)}", flush=True)
-
-        elif ev.type == StreamEventType.TOOL_OUTPUT:
-            stream = ev.data.get("stream", "stdout")
-            line = ev.data.get("line", "")
-            if stream == "stderr":
-                print(f"[stderr] {line}", flush=True)
-            else:
-                print(line, flush=True)
-
-        elif ev.type == StreamEventType.ERROR:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(f"\n{error('[error]')} {ev.data.get('message')}", flush=True)
-
-        elif ev.type == StreamEventType.DONE:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-
-    return on_event
 
 
 # ── Main ───────────────────────────────────────────────────────────────────
@@ -147,7 +97,7 @@ def main():
         system_prompt="You are a helpful assistant that can analyze CSV files. Use the provided tools to read and aggregate data from CSV files. Provide clear and concise answers.",
     )
 
-    on_event = make_stream_handler()
+    on_event = make_console_stream_handler()
 
     print(f"Agent: {colored(agent.name, BLUE)}  |  Streaming mode")
     print("Ask about the CSV. Type 'quit' to exit.\n")

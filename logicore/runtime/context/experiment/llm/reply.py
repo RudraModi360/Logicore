@@ -3,9 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Any, Dict, Optional
 
 _TRUNCATED_REASONS = frozenset({"length", "max_tokens", "max_tokens_reached", "token_limit"})
+
+
+def invalid_json_args(raw_args: str, exc: json.JSONDecodeError) -> Dict[str, Any]:
+    """Structured error payload for unparseable tool-call arguments."""
+    stripped = raw_args.strip()
+    return {
+        "__invalid_json__": raw_args[:300],
+        "__invalid_json_error__": f"{exc.msg} (at char {exc.pos} of {len(raw_args)})",
+        "__invalid_json_len__": len(raw_args),
+        "__invalid_json_truncated__": bool(stripped and not stripped.endswith("}")),
+    }
 
 
 def message_reasoning(message: Dict[str, Any]) -> Optional[str]:
@@ -42,7 +54,7 @@ class LLMReply:
     message: Dict[str, Any]
     prompt_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
-    # Timing reported by the backend where available (uzu fills these in).
+    # Timing reported by the backend where available.
     tokens_per_second: Optional[float] = None
     time_to_first_token: Optional[float] = None
     prefill_tokens_per_second: Optional[float] = None

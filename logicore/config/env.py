@@ -38,11 +38,11 @@ def _raw(key: str, default: Optional[str] = None) -> Optional[str]:
     if value is not None:
         return value
     if key in _DEPRECATED_ALIASES:
-        new_key = _DEPRECATED_ALIASES[key]
-        value = os.getenv(new_key)
+        old_key = _DEPRECATED_ALIASES[key]
+        value = os.getenv(old_key)
         if value is not None:
             warnings.warn(
-                f"Environment variable '{key}' is deprecated; use '{new_key}' instead.",
+                f"Environment variable '{old_key}' is deprecated; use '{key}' instead.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -64,9 +64,12 @@ def resolve(explicit, env_name: str, default):
 
 
 def storage_root() -> Path:
-    """Resolve the master storage root (all persisted state lives under it)."""
+    """Resolve the master storage root (all persisted state lives under it).
+
+    ``_raw`` already honors the deprecated ``STORAGE_ROOT`` alias, so a
+    single lookup suffices.
+    """
     return _expand(
         _raw("LOGICORE_STORAGE_ROOT")
-        or _raw("STORAGE_ROOT")
         or str(Path.home() / ".logicore")
     )

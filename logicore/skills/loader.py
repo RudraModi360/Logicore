@@ -74,31 +74,37 @@ class SkillLoader:
     # ─── Core Loading ────────────────────────────────────────────────
 
     @staticmethod
-    def load(skill_dir: str, use_cache: bool = True) -> Optional[Skill]:
+    def _is_within_dir(child: Path, root: Path) -> bool:
+        try:
+            real_child = os.path.realpath(str(child))
+            real_root = os.path.realpath(str(root))
+            return os.path.commonpath([real_child, real_root]) == real_root
+        except (ValueError, OSError):
+            return False
+
+    @staticmethod
+    def load(
+        skill_dir: str,
+        use_cache: bool = True,
+        *,
+        allow_script_execution: bool = False,
+    ) -> Optional[Skill]:
         """
         Load a skill from a directory containing SKILL.md.
 
-        Discovers:
-        - SKILL.md → metadata + instructions (Knowledge Layer)
-        - examples/ → example workflows
-        - templates/ → reusable templates
-        - validation_rules/ → quality checklists
-        - scripts/ → optional executable capabilities (Execution Layer)
-
-        Args:
-            skill_dir: Path to the skill directory
-            use_cache: Whether to use skill cache
-
-        Returns:
-            Skill instance or None if invalid
+        Security: ``scripts/*.py`` files are **not** executed in-process during
+        loading unless ``allow_script_execution=True`` is explicitly passed.
         """
         skill_path = Path(skill_dir)
+        if skill_path.is_symlink():
+            logger.warning(f"[SkillLoader] Rejected symlink skill dir: {skill_dir}")
+            return None
         skill_md = skill_path / "SKILL.md"
 
-        if not skill_md.exists():
+        if not skill_md.exists() or skill_md.is_symlink():
             return None
 
-        cache_key = str(skill_path.resolve())
+        cache_key = f"{skill_path.resolve()}::exec={int(allow_script_execution)}"
         if use_cache and cache_key in SkillLoader._skill_cache:
             logger.debug(f"[SkillLoader] Loading skill from cache: {skill_path.name}")
             return SkillLoader._skill_cache[cache_key]
@@ -114,7 +120,9 @@ class SkillLoader:
             validation_rules = SkillLoader._discover_validation_rules(skill_path)
 
             # ─── Execution Layer Discovery (Optional) ───────────────
-            capabilities = SkillLoader._discover_capabilities(skill_path)
+            capabilities = SkillLoader._discover_capabilities(
+                skill_path, allow_script_execution=allow_script_execution
+            )
 
             skill = Skill(
                 metadata=metadata_obj,
@@ -145,7 +153,7 @@ class SkillLoader:
 
         examples = []
         for f in sorted(examples_dir.iterdir()):
-            if f.is_file() and f.suffix in ('.md', '.txt', '.py', '.json'):
+            if f.is_file() and not f.is_symlink() and f.suffix in ('.md', '.txt', '.py', '.json'):
                 try:
                     examples.append(f.read_text(encoding="utf-8"))
                 except Exception as e:
@@ -156,12 +164,12 @@ class SkillLoader:
     def _discover_templates(skill_path: Path) -> List[str]:
         """Discover template files in templates/ directory."""
         templates_dir = skill_path / "templates"
-        if not templates_dir.exists():
+        if not templates_dir.exists() or templates_dir.is_symlink():
             return []
 
         templates = []
         for f in sorted(templates_dir.iterdir()):
-            if f.is_file():
+            if f.is_file() and not f.is_symlink():
                 try:
                     templates.append(f.read_text(encoding="utf-8"))
                 except Exception as e:
@@ -193,12 +201,16 @@ class SkillLoader:
     # ─── Execution Layer Discovery (Optional Capabilities) ───────────
 
     @staticmethod
-    def _discover_capabilities(skill_path: Path) -> List[Capability]:
+    def _discover_capabilities(
+        skill_path: Path,
+        *,
+        allow_script_execution: bool = False,
+    ) -> List[Capability]:
         """
         Discover executable capabilities in a skill directory.
 
         Looks for:
-        - scripts/*.py → Python script capabilities
+        - scripts/*.py → Python script capabilities (metadata-only unless opted in)
         - scripts/*.js → JavaScript capabilities
 
         Returns list of Capability objects (may be empty for knowledge-only skills).
@@ -206,15 +218,20 @@ class SkillLoader:
         capabilities = []
         scripts_dir = skill_path / "scripts"
 
-        if not scripts_dir.exists():
+        if not scripts_dir.exists() or scripts_dir.is_symlink():
             return capabilities
 
         for script_file in sorted(scripts_dir.iterdir()):
-            if not script_file.is_file():
+            if not script_file.is_file() or script_file.is_symlink():
                 continue
 
             if script_file.suffix == '.py':
-                caps = SkillLoader._discover_python_capabilities(script_file, skill_path.name)
+                if allow_script_execution:
+                    caps = SkillLoader._discover_python_capabilities(script_file, skill_path.name)
+                else:
+                    caps = SkillLoader._discover_script_capabilities(
+                        script_file, skill_path.name, language="python"
+                    )
                 capabilities.extend(caps)
             elif script_file.suffix in ('.js', '.mjs'):
                 caps = SkillLoader._discover_script_capabilities(
@@ -229,13 +246,17 @@ class SkillLoader:
         """
         Discover tool functions from a Python file and wrap as Capabilities.
 
-        Functions with docstrings and type hints become TOOL capabilities.
+        Only invoked when ``allow_script_execution=True`` is explicitly opted in.
         """
+        import hashlib
         import importlib.util
         import inspect
 
         capabilities = []
         try:
+            if py_file.is_symlink():
+                logger.warning(f"[SkillLoader] Blocked symlink skill script: {py_file.name}")
+                return []
             content = py_file.read_text(encoding="utf-8")
 
             try:
@@ -248,8 +269,9 @@ class SkillLoader:
                 logger.warning(f"[SkillLoader] Blocked skill file {py_file.name}: contains dangerous AST patterns")
                 return []
 
+            digest = hashlib.sha256(str(py_file.resolve()).encode("utf-8")).hexdigest()[:12]
             spec = importlib.util.spec_from_file_location(
-                f"skill_script_{py_file.stem}", str(py_file)
+                f"skill_script_{py_file.stem}_{digest}", str(py_file)
             )
             if spec is None or spec.loader is None:
                 return []
@@ -334,16 +356,22 @@ class SkillLoader:
     # ─── Discovery (Directory Scanning) ──────────────────────────────
 
     @staticmethod
-    def discover(skills_dir: str) -> List[Skill]:
+    def discover(skills_dir: str, *, allow_script_execution: bool = False) -> List[Skill]:
         """Discover all skills in a parent directory."""
         skills_path = Path(skills_dir)
-        if not skills_path.exists():
+        if not skills_path.exists() or skills_path.is_symlink():
             return []
 
         skills = []
         for item in skills_path.iterdir():
-            if item.is_dir() and (item / "SKILL.md").exists():
-                skill = SkillLoader.load(str(item))
+            if item.is_symlink() or not item.is_dir():
+                continue
+            if not SkillLoader._is_within_dir(item, skills_path):
+                continue
+            if (item / "SKILL.md").exists():
+                skill = SkillLoader.load(
+                    str(item), allow_script_execution=allow_script_execution
+                )
                 if skill:
                     skills.append(skill)
         return skills
@@ -389,26 +417,62 @@ class SkillLoader:
             return []
 
     @staticmethod
-    def load_skill_by_index(skills_dir: str, skill_name: str, use_cache: bool = True) -> Optional[Skill]:
+    def _resolve_indexed_skill_dir(skills_dir: str, rel_entry: str) -> Optional[Path]:
+        root = Path(skills_dir)
+        if not rel_entry or os.path.isabs(rel_entry) or "\x00" in rel_entry:
+            return None
+        parts = Path(rel_entry).parts
+        if ".." in parts:
+            return None
+        candidate = root / rel_entry
+        if candidate.name.upper() == "SKILL.MD":
+            candidate = candidate.parent
+        if candidate.is_symlink() or not SkillLoader._is_within_dir(candidate, root):
+            return None
+        return candidate
+
+    @staticmethod
+    def load_skill_by_index(
+        skills_dir: str,
+        skill_name: str,
+        use_cache: bool = True,
+        *,
+        allow_script_execution: bool = False,
+    ) -> Optional[Skill]:
         """Load a specific skill on-demand using the index for path resolution."""
         logger.info(f"[SkillLoader] Using skill: {skill_name}")
         entries = SkillLoader.load_skill_index(skills_dir, use_cache=use_cache)
         for entry in entries:
             if entry.name == skill_name:
-                # entry.path may be "skill_name/SKILL.md" — strip filename to get directory
-                entry_dir = str(Path(entry.path).parent)
-                skill_path = Path(skills_dir) / entry_dir
-                return SkillLoader.load(str(skill_path), use_cache=use_cache)
+                skill_path = SkillLoader._resolve_indexed_skill_dir(skills_dir, entry.path)
+                if skill_path is None:
+                    logger.warning(f"[SkillLoader] Blocked unsafe index path for '{skill_name}': {entry.path}")
+                    return None
+                return SkillLoader.load(
+                    str(skill_path),
+                    use_cache=use_cache,
+                    allow_script_execution=allow_script_execution,
+                )
 
-        skill_path = Path(skills_dir) / skill_name
-        if skill_path.is_dir():
-            return SkillLoader.load(str(skill_path), use_cache=use_cache)
+        skill_path = SkillLoader._resolve_indexed_skill_dir(skills_dir, skill_name)
+        if skill_path is not None and skill_path.is_dir():
+            return SkillLoader.load(
+                str(skill_path),
+                use_cache=use_cache,
+                allow_script_execution=allow_script_execution,
+            )
 
         logger.warning(f"[SkillLoader] Skill '{skill_name}' not found in index or filesystem")
         return None
 
     @staticmethod
-    def load_skills_batch(skills_dir: str, skill_names: List[str], use_cache: bool = True) -> List[Skill]:
+    def load_skills_batch(
+        skills_dir: str,
+        skill_names: List[str],
+        use_cache: bool = True,
+        *,
+        allow_script_execution: bool = False,
+    ) -> List[Skill]:
         """Load multiple skills at once."""
         logger.info(f"[SkillLoader] Using skills (batch): {', '.join(skill_names)}")
         loaded_skills = []
@@ -418,14 +482,25 @@ class SkillLoader:
         for skill_name in skill_names:
             if skill_name in entry_map:
                 entry = entry_map[skill_name]
-                skill_path = Path(skills_dir) / entry.path
-                skill = SkillLoader.load(str(skill_path), use_cache=use_cache)
+                skill_path = SkillLoader._resolve_indexed_skill_dir(skills_dir, entry.path)
+                if skill_path is None:
+                    logger.warning(f"[SkillLoader] Blocked unsafe index path for '{skill_name}': {entry.path}")
+                    continue
+                skill = SkillLoader.load(
+                    str(skill_path),
+                    use_cache=use_cache,
+                    allow_script_execution=allow_script_execution,
+                )
                 if skill:
                     loaded_skills.append(skill)
             else:
-                skill_path = Path(skills_dir) / skill_name
-                if skill_path.is_dir():
-                    skill = SkillLoader.load(str(skill_path), use_cache=use_cache)
+                skill_path = SkillLoader._resolve_indexed_skill_dir(skills_dir, skill_name)
+                if skill_path is not None and skill_path.is_dir():
+                    skill = SkillLoader.load(
+                        str(skill_path),
+                        use_cache=use_cache,
+                        allow_script_execution=allow_script_execution,
+                    )
                     if skill:
                         loaded_skills.append(skill)
                 else:
@@ -601,8 +676,12 @@ class SkillLoader:
         """Validate that an AST tree doesn't contain dangerous patterns."""
         import ast
 
-        dangerous_calls = {'exec', 'eval', 'compile', '__import__'}
-        dangerous_modules = {'subprocess', 'sys', 'shutil', 'importlib', 'socket', 'pickle', 'multiprocessing'}
+        dangerous_calls = {'exec', 'eval', 'compile', '__import__', 'getattr', 'setattr', 'delattr', 'open'}
+        dangerous_modules = {
+            'subprocess', 'sys', 'shutil', 'importlib', 'socket', 'pickle',
+            'multiprocessing', 'os', 'builtins', 'runpy', 'ctypes', 'urllib',
+            'requests', 'http', 'pathlib',
+        }
         dangerous_attrs = {
             '__import__', '__builtins__', '__subclasses__', '__bases__',
             '__globals__', '__code__', '__dict__', '__class__',

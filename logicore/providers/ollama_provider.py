@@ -1,6 +1,6 @@
 import ollama
 from typing import Optional, Dict, Any
-from .base import LLMProvider
+from .base import LLMProvider, ProviderCapability
 from logicore.providers.utils import extract_openai_capabilities
 
 
@@ -11,6 +11,12 @@ class OllamaProvider(LLMProvider):
     are handled by OllamaGateway in gateway.py.
     """
     provider_name = "ollama"
+    _capabilities = {
+        ProviderCapability.CHAT,
+        ProviderCapability.STREAMING,
+        ProviderCapability.TOOLS,
+        ProviderCapability.JSON_MODE,
+    }
 
     def __init__(self, model_name: str, api_key: Optional[str] = None, endpoint: Optional[str] = None,
                  model_config: Optional[Dict[str, Any]] = None, **kwargs):
@@ -27,6 +33,10 @@ class OllamaProvider(LLMProvider):
         # kwargs to httpx.)
         kwargs.setdefault("timeout", 180.0)
         self.client = ollama.Client(**kwargs)
+        if isinstance(caps.get("supports_vision"), bool):
+            self.supports_vision = caps["supports_vision"]
+        else:
+            self.supports_vision = self._discover_supports_vision()
         explicit_context = (
             model_config.get("context_length")
             if isinstance(model_config, dict)
@@ -39,6 +49,17 @@ class OllamaProvider(LLMProvider):
             self.context_window = self._discover_context_window()
             self.context_window_source = "ollama_ps" if self.context_window else "profile"
         self.setup_model_profile(model_config)
+
+    def _discover_supports_vision(self) -> bool:
+        """Detect vision capability from Ollama's model metadata (``/api/show``)."""
+        try:
+            info = self.client.show(self.model_name)
+        except Exception:
+            return False
+        raw_caps = info.get("capabilities") if isinstance(info, dict) else getattr(info, "capabilities", None)
+        if isinstance(raw_caps, (list, tuple, set)):
+            return any(str(c).strip().lower() == "vision" for c in raw_caps)
+        return False
 
     def _discover_context_window(self) -> Optional[int]:
         """Read the loaded model's context limit from Ollama when available."""

@@ -73,12 +73,40 @@ class EmergencyStrategy:
 
     def _truncate_largest(self, history: List[Dict[str, Any]], count_tokens: Callable[[List[Dict[str, Any]]], int],
                           limit: int) -> None:
-        for _ in range(12):
+        max_passes = min(64, max(12, len(history)))
+        for _ in range(max_passes):
             if count_tokens(history) <= limit or not history:
                 return
             m = max(history, key=lambda item: self.view.counter.message(item))
             text = m.get("content") or ""
             if len(text) < 1200:
+                # Reclaim oversized reasoning or tool_calls payloads when content itself is short.
+                rz = m.get("reasoning_content") or m.get("reasoning")
+                if isinstance(rz, str) and len(rz) >= 400:
+                    m.pop("reasoning_content", None)
+                    m.pop("reasoning", None)
+                    self.emit("emergency", "dropped_reasoning", role=m.get("role"), chars=len(rz))
+                    continue
+                tcs = m.get("tool_calls")
+                shrunk_tc = False
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                        raw_args = fn.get("arguments")
+                        if isinstance(raw_args, str) and len(raw_args) > 600:
+                            spill_tc = self._save_spill("tool_args", raw_args, f"oversized {fn.get('name', 'tool')} args")
+                            fn["arguments"] = raw_args[:300] + f"... [truncated; full in {spill_tc}]"
+                            shrunk_tc = True
+                        elif isinstance(raw_args, dict):
+                            import json as _json
+                            s_args = _json.dumps(raw_args, ensure_ascii=False, default=str)
+                            if len(s_args) > 600:
+                                spill_tc = self._save_spill("tool_args", s_args, f"oversized {fn.get('name', 'tool')} args")
+                                fn["arguments"] = {"_truncated": s_args[:300], "_spill": spill_tc}
+                                shrunk_tc = True
+                if shrunk_tc:
+                    self.emit("emergency", "truncated_tool_calls", role=m.get("role"))
+                    continue
                 return
             meta = m.setdefault("_meta", {})
             full_text = meta.setdefault("full", text)
@@ -113,6 +141,21 @@ class EmergencyStrategy:
             self.emit("emergency", "truncated_message", role=m["role"], chars=len(text), spill=spill,
                       distilled=bool(meta.get("emergency_distilled")))
 
+    def _strip_largest_images(self, history: List[Dict[str, Any]], count_tokens: Callable[[List[Dict[str, Any]]], int], limit: int) -> None:
+        """Cheapest reversible relief first: drop pixels, keep descriptors."""
+        for _ in range(24):
+            if count_tokens(history) <= limit:
+                return
+            best, best_cost = None, 0
+            for m in history:
+                cost = sum(int(i.get("est_tokens") or 0) for i in ((m.get("_meta") or {}).get("images") or []) if isinstance(i, dict))
+                if cost > best_cost:
+                    best, best_cost = m, cost
+            if best is None:
+                return
+            if self.clear.clear_images(best):
+                self.emit("emergency", "stripped_image", role=best.get("role"), est_tokens=best_cost)
+
     def apply(self, history: List[Dict[str, Any]], lim: Limits) -> List[Dict[str, Any]]:
         def count_tokens(items: List[Dict[str, Any]]) -> int:
             return self.view.tokens(items)
@@ -127,5 +170,6 @@ class EmergencyStrategy:
             )
             if not changed:
                 break
+        self._strip_largest_images(history, count_tokens, lim.prompt_limit)
         self._truncate_largest(history, count_tokens, lim.prompt_limit)
         return history

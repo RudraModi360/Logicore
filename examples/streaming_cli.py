@@ -30,6 +30,7 @@ import sys
 from typing import Optional
 
 from logicore.agent import Agent
+from logicore.stream import make_console_stream_handler
 from logicore.stream.events import StreamEventType
 from logicore.utils.colors import colored, error, success, tool_call, tool_result, thinking, info, warning, banner, BLUE, GREEN, RED, GRAY, RESET, DIM
 
@@ -168,58 +169,12 @@ def _raw_stream(provider, model: str, prompt: str, debug: bool = False) -> None:
 
 def _agent_stream_sync(agent: Agent, prompt: str, debug: bool = False) -> None:
     """Synchronous wrapper for agent streaming."""
-    in_thinking = [False]
-
-    def on_event(ev):
-        if ev.type == StreamEventType.TOKEN:
-            if in_thinking[0]:
-                print(f"{RESET}</THINKING>{RESET}", flush=True)
-                in_thinking[0] = False
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.REASONING:
-            if not in_thinking[0]:
-                print(f"{GRAY}<THINKING>{RESET}", end="", flush=True)
-                in_thinking[0] = True
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_CHUNK:
-            if in_thinking[0]:
-                print(f"{RESET}</THINKING>{RESET}", flush=True)
-                in_thinking[0] = False
-            if ev.data.get("args_delta") == "":
-                print(f"\n{tool_call(ev.data.get('name', '?'))}()", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_START:
-            if in_thinking[0]:
-                print(f"{RESET}</THINKING>{RESET}", flush=True)
-                in_thinking[0] = False
-            print(f"\n{tool_call(ev.data.get('name', '?'))}({ev.data.get('args')})", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_END:
-            status = "ok" if ev.data.get("success") else "FAILED"
-            preview = ev.data.get("preview", "")
-            print(f"{tool_result(ev.data.get('success'), f'{status} {preview[:120]}')}", flush=True)
-        elif ev.type == StreamEventType.TOOL_OUTPUT:
-            stream = ev.data.get("stream", "stdout")
-            line = ev.data.get("line", "")
-            if stream == "stderr":
-                print(f"{DIM}[stderr]{RESET} {line}", flush=True)
-            else:
-                print(line, flush=True)
-        elif ev.type == StreamEventType.ERROR:
-            if in_thinking[0]:
-                print(f"{RESET}</THINKING>{RESET}", flush=True)
-                in_thinking[0] = False
-            print(f"\n{error('[error]')} {ev.data.get('message')}", flush=True)
-            import traceback
-            traceback.print_exc()
-        elif ev.type == StreamEventType.DONE:
-            if in_thinking[0]:
-                print(f"{RESET}</THINKING>{RESET}", flush=True)
-                in_thinking[0] = False
-        elif debug or ev.type == StreamEventType.ERROR:
-            print(f"\n{DIM}[{ev.type}]{RESET} {ev.data}", flush=True)
-
+    on_event = make_console_stream_handler(
+        thinking_tags=True,
+        show_tool_call_chunks=True,
+        debug=debug,
+    )
     agent.stream_sync(prompt, on_event=on_event)
-    if in_thinking[0]:
-        print(f"{RESET}</THINKING>{RESET}", flush=True)
     print()
 
 

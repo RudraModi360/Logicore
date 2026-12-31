@@ -319,11 +319,12 @@ class FeedbackDetector:
         if llm_call is None or not user_message or len(user_message.strip()) < 10:
             return result
         
-        # Check if the message has correction-like signals (sarcasm, frustration, etc.)
+        # Check if the message has correction-like signals (word-bounded so
+        # words like "json", "know", "note", "node", "another" never trigger).
         tone_signals = re.compile(
-            r"(?:thanks\s+but|no|nah|ugh|seriously|are\s+you\s+sure|that'?s?\s+not|"
+            r"\b(?:thanks\s+but|no|nah|ugh|seriously|are\s+you\s+sure|that'?s?\s+not|"
             r"you\s+(?:didn'?t|haven'?t|missed)|still\s+(?:not|broken|wrong)|"
-            r"that\s+(?:didn'?t|doesn'?t|won'?t))",
+            r"that\s+(?:didn'?t|doesn'?t|won'?t))\b",
             re.IGNORECASE,
         )
         if not tone_signals.search(user_message):

@@ -7,10 +7,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from logicore import Agent
 from logicore.storage import create_storage
 
-storage = create_storage(
-    db_url=os.environ.get("LOGICORE_DB_URL", ""),
-    snapshot_enabled=True,
-)
+_storage_kwargs = {"enable_snapshot_sync": True}
+_db_url = os.environ.get("LOGICORE_STORAGE_DB_URL", "")
+if _db_url:
+    _storage_kwargs["url"] = _db_url
+storage = create_storage(**_storage_kwargs)
 agent = Agent(provider="ollama", model="gpt-oss:20b-cloud", storage=storage, debug=True, telemetry=True)
 sid = agent.create_session(session_id='session-70a9a4f8')
 

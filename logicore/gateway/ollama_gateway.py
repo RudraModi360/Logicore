@@ -5,6 +5,7 @@ Ollama gateway for local models via the ollama SDK.
 from typing import List, Dict, Any, Optional
 import asyncio
 import logging
+import threading
 
 from .base import (
     ProviderGateway,
@@ -17,8 +18,10 @@ from .base import (
     STREAM_HEARTBEAT_INTERVAL_SECONDS,
     StreamIdleTimeout,
     ProviderEndpointError,
+    _flush_deferred_tool_images,
     _to_endpoint_error,
 )
+from .errors import is_image_capability_error, is_safety_error
 
 
 # Transient empty-response retries (local Ollama occasionally returns an
@@ -64,6 +67,47 @@ def _ollama_usage(response) -> Optional[dict]:
     return usage
 
 
+def _normalize_ollama_tool_calls(raw_calls) -> List[Dict[str, Any]]:
+    """Convert Ollama SDK ToolCall objects or dicts to standard OpenAI-style dicts.
+
+    Without this, downstream adapters that expect dicts (e.g. ContextManager /
+    experiment_adapter) silently drop Ollama tool calls and break assistant ->
+    tool pairing, causing vision/tool loops on local models.
+    """
+    import json as _json
+
+    out: List[Dict[str, Any]] = []
+    for idx, tc in enumerate(raw_calls or []):
+        if isinstance(tc, dict):
+            fn = tc.get("function") or {}
+            name = fn.get("name") or tc.get("name") or ""
+            args = fn.get("arguments", tc.get("arguments", {}))
+            cid = tc.get("id") or f"call_{name or 'tool'}_{idx}"
+        elif hasattr(tc, "function"):
+            fn = getattr(tc, "function", None)
+            name = getattr(fn, "name", "") if fn is not None else ""
+            args = getattr(fn, "arguments", {}) if fn is not None else {}
+            cid = getattr(tc, "id", None) or f"call_{name or 'tool'}_{idx}"
+        else:
+            continue
+        if isinstance(args, str):
+            try:
+                args = _json.loads(args) if args.strip() else {}
+            except (ValueError, TypeError):
+                args = {"__invalid_json__": args[:300]}
+        elif not isinstance(args, dict):
+            try:
+                args = dict(args)
+            except Exception:
+                args = {}
+        out.append({
+            "id": str(cid),
+            "type": "function",
+            "function": {"name": str(name), "arguments": _json.dumps(args)},
+        })
+    return out
+
+
 class OllamaGateway(ProviderGateway):
     """Gateway for Ollama (local models via ollama SDK).
     
@@ -83,6 +127,7 @@ class OllamaGateway(ProviderGateway):
         """Convert OpenAI-style messages → Ollama format. Returns (filtered, has_images)."""
         from logicore.providers.utils import extract_content
 
+        messages = _flush_deferred_tool_images(messages)
         _gateway_debug(
             self,
             (
@@ -160,15 +205,27 @@ class OllamaGateway(ProviderGateway):
         _gateway_debug(self, f"prepare_messages output: count={len(filtered)}, has_images={has_images}")
         return filtered, has_images
 
-    def _simplify_tools(self, tools, has_images):
-        """Simplify tool schemas for Ollama; disable when images present."""
-        if has_images or not tools:
+    def _simplify_tools(self, tools, has_images=False):
+        """Simplify tool schemas for Ollama while preserving tools with images."""
+        if not tools:
             return None
         from logicore.providers.utils import simplify_tool_schema
         return [simplify_tool_schema(t) for t in tools]
 
-    async def chat(self, messages, tools=None, max_tokens=None) -> NormalizedMessage:
-        filtered, has_images = self._prepare_messages(messages)
+    def _resolve_think(self, reasoning_effort: Optional[str] = None) -> Optional[bool]:
+        if reasoning_effort is not None:
+            norm = str(reasoning_effort).strip().lower()
+            if norm in ("off", "none", "disabled", "false"):
+                return False
+            if norm in ("low", "medium", "high", "deep", "minimal", "true"):
+                return True
+        return getattr(self, "think", None)
+
+    async def chat(
+        self, messages, tools=None, max_tokens=None,
+        temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
+        filtered, has_images = await asyncio.to_thread(self._prepare_messages, messages)
         if not filtered:
             raise ValueError("No valid messages to send to Ollama")
 
@@ -177,10 +234,16 @@ class OllamaGateway(ProviderGateway):
         _gateway_debug(self, f"chat request: messages={len(filtered)}, tools={len(sdk_tools) if sdk_tools else 0}")
 
         try:
-            kwargs = dict(model=self.model_name, messages=filtered, tools=sdk_tools)
+            kwargs = dict(model=self.model_name, messages=filtered)
+            if sdk_tools:
+                kwargs["tools"] = sdk_tools
             options = {}
             if max_tokens:
                 options["num_predict"] = max_tokens
+            if temperature is not None:
+                options["temperature"] = temperature
+            if stop:
+                options["stop"] = stop
             # Pass context window size to Ollama (default 4096 is too small for most agents)
             ctx = getattr(self.provider, "context_window", None)
             if ctx is None:
@@ -199,8 +262,8 @@ class OllamaGateway(ProviderGateway):
             if getattr(self.provider, "supports_keep_alive", True) is not False:
                 kwargs["keep_alive"] = getattr(self, "keep_alive", -1)
 
-            # Enable thinking if configured
-            think = getattr(self, "think", None)
+            # Enable/disable thinking explicitly based on reasoning_effort or gateway.think
+            think = self._resolve_think(reasoning_effort)
             if think is not None:
                 kwargs["think"] = think
 
@@ -211,10 +274,10 @@ class OllamaGateway(ProviderGateway):
             response: Any = None
             for _attempt in range(OLLAMA_EMPTY_RETRY_ATTEMPTS):
                 try:
-                    response = self.provider.client.chat(**kwargs)
+                    response = await asyncio.to_thread(self.provider.client.chat, **kwargs)
                     if response and "message" in response:
                         message = response["message"]
-                        if message.get("content") or message.get("tool_calls"):
+                        if message.get("content") or message.get("tool_calls") or message.get("thinking"):
                             break
                     last_err = ValueError(
                         "Ollama returned empty message with no content or tool calls"
@@ -229,23 +292,20 @@ class OllamaGateway(ProviderGateway):
                 raise last_err or ValueError("Ollama returned invalid response structure")
 
             message = response["message"]
-            if not message.get("content") and not message.get("tool_calls"):
+            thinking = message.get("thinking", "") or ""
+            content = message.get("content", "") or ""
+            if not content and not message.get("tool_calls") and not thinking:
                 raise ValueError("Ollama returned empty message with no content or tool calls")
-
-            thinking = message.get("thinking", "")
-            content = message.get("content", "")
 
             if thinking and not content:
                 _gateway_debug(self, f"Model returned thinking only ({len(thinking)} chars), no content")
-                content = ""
 
-            tcs = message.get("tool_calls") or []
+            tcs = _normalize_ollama_tool_calls(message.get("tool_calls") or [])
             if tcs:
-                names = [tc.get("function", {}).get("name") if isinstance(tc, dict) else getattr(tc, "function", None) for tc in tcs]
+                names = [tc.get("function", {}).get("name") for tc in tcs]
                 _gateway_debug(
                     self,
-                    f"Response: {len(content)} chars content, "
-                    f"tool_calls={[n.get('name') if isinstance(n, dict) else n for n in names]}",
+                    f"Response: {len(content)} chars content, tool_calls={names}",
                 )
             else:
                 _gateway_debug(self, f"Response: {len(content)} chars content, no tool calls")
@@ -256,8 +316,10 @@ class OllamaGateway(ProviderGateway):
             return NormalizedMessage(
                 role=message.get("role", "assistant"),
                 content=content,
-                tool_calls=message.get("tool_calls", []),
+                tool_calls=tcs,
                 usage=usage,
+                finish_reason=_pick(response, "done_reason") or ("tool_calls" if tcs else "stop"),
+                reasoning=thinking or None,
             )
         except Exception as e:
             error_msg = str(e).lower()
@@ -268,14 +330,16 @@ class OllamaGateway(ProviderGateway):
                 or "name cannot be empty" in error_msg
             ):
                 _gateway_debug(self, "gemini-style tool-history error detected, retrying with sanitized history")
-                filtered_retry, _ = self._prepare_messages(
+                filtered_retry, _ = await asyncio.to_thread(
+                    self._prepare_messages,
                     messages,
                     include_assistant_tool_calls=False,
                     coerce_tool_messages_to_user=True,
                 )
-                response = self.provider.client.chat(
-                    model=self.model_name, messages=filtered_retry, tools=sdk_tools,
-                )
+                retry_kw = dict(model=self.model_name, messages=filtered_retry)
+                if sdk_tools:
+                    retry_kw["tools"] = sdk_tools
+                response = await asyncio.to_thread(self.provider.client.chat, **retry_kw)
                 if not response or "message" not in response:
                     raise ValueError("Ollama retry returned invalid response structure")
                 message = response["message"]
@@ -284,49 +348,71 @@ class OllamaGateway(ProviderGateway):
 
                 usage = _ollama_usage(response)
 
+                tcs_retry = _normalize_ollama_tool_calls(message.get("tool_calls") or [])
                 return NormalizedMessage(
                     role=message.get("role", "assistant"),
                     content=message.get("content", ""),
-                    tool_calls=message.get("tool_calls", []),
+                    tool_calls=tcs_retry,
                     usage=usage,
+                    finish_reason=_pick(response, "done_reason") or ("tool_calls" if tcs_retry else "stop"),
+                    reasoning=message.get("thinking") or None,
                 )
             if "empty" in error_msg or "invalid" in error_msg:
                 if "must be a string" not in error_msg:
                     raise ValueError(f"Ollama error: {e}. Try a different model or check Ollama is running.")
-            if ("support" in error_msg and "image" in error_msg) or "must be a string" in error_msg:
+            if not is_safety_error(e) and is_image_capability_error(e):
                 raise ValueError("Model does not support image/media input. Please remove media from your request.") from e
             if isinstance(e, ProviderEndpointError):
                 raise
             raise _to_endpoint_error(e, self.provider, self.model_name) from e
 
-    async def chat_stream(self, messages, tools=None, on_token=None, on_event=None, max_tokens=None) -> NormalizedMessage:
-        filtered, has_images = self._prepare_messages(messages)
+    async def chat_stream(
+        self, messages, tools=None, on_token=None, on_event=None, max_tokens=None,
+        temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
+        filtered, has_images = await asyncio.to_thread(self._prepare_messages, messages)
         if not filtered:
             raise ValueError("No valid messages to send to Ollama")
 
         sdk_tools = self._simplify_tools(tools, has_images)
         # Queue carries dicts: {"kind": "token"|"event", ...} or None sentinel.
         item_queue = asyncio.Queue()
-        result_holder = {"message": None, "error": None, "usage": None}
+        result_holder = {"message": None, "error": None, "usage": None, "reasoning": ""}
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
+        stopped = threading.Event()
+
+        def enqueue(item):
+            if not stopped.is_set():
+                try:
+                    loop.call_soon_threadsafe(item_queue.put_nowait, item)
+                except RuntimeError:
+                    pass  # The consumer's loop has already closed.
         
         # Get configuration options
         treat_thinking_as_content = getattr(self, "treat_thinking_as_content", False)
-        think = getattr(self, "think", None)
+        think = self._resolve_think(reasoning_effort)
 
         _gateway_debug(self, f"chat_stream request: messages={len(filtered)}, tools={len(sdk_tools) if sdk_tools else 0}, treat_thinking_as_content={treat_thinking_as_content}")
 
         def sync_stream(stream_messages):
             full_content = ""
+            full_thinking = ""
             tool_calls_result = []
             stream_usage = None
+            stream = None
 
             try:
-                kwargs = dict(model=self.model_name, messages=stream_messages, tools=sdk_tools, stream=True)
+                kwargs = dict(model=self.model_name, messages=stream_messages, stream=True)
+                if sdk_tools:
+                    kwargs["tools"] = sdk_tools
                 options = {}
                 if max_tokens:
                     options["num_predict"] = max_tokens
+                if temperature is not None:
+                    options["temperature"] = temperature
+                if stop:
+                    options["stop"] = stop
                 ctx = getattr(self.provider, "context_window", None)
                 if ctx is None:
                     try:
@@ -350,6 +436,8 @@ class OllamaGateway(ProviderGateway):
                 stream = self.provider.client.chat(**kwargs)
 
                 for chunk in stream:
+                    if stopped.is_set():
+                        break
                     msg = None
                     if isinstance(chunk, dict) and "message" in chunk:
                         msg = chunk["message"]
@@ -384,7 +472,7 @@ class OllamaGateway(ProviderGateway):
                         token = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
                         if token:
                             full_content += token
-                            asyncio.run_coroutine_threadsafe(item_queue.put({"kind": "token", "text": token}), loop)
+                            enqueue({"kind": "token", "text": token})
 
                         # Reasoning / extended-thinking tokens.
                         # If treat_thinking_as_content is True, treat thinking tokens as normal content.
@@ -393,13 +481,11 @@ class OllamaGateway(ProviderGateway):
                             if treat_thinking_as_content:
                                 # Treat thinking as normal content (useful for models that don't separate thinking)
                                 full_content += think_token
-                                asyncio.run_coroutine_threadsafe(item_queue.put({"kind": "token", "text": think_token}), loop)
+                                enqueue({"kind": "token", "text": think_token})
                             else:
                                 # Emit as reasoning event (default behavior)
-                                asyncio.run_coroutine_threadsafe(
-                                    item_queue.put({"kind": "event", "event": {"type": "reasoning", "data": {"delta": think_token}}}),
-                                    loop,
-                                )
+                                full_thinking += think_token
+                                enqueue({"kind": "event", "event": {"type": "reasoning", "data": {"delta": think_token}}})
 
                         tc = msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
                         if tc:
@@ -413,10 +499,17 @@ class OllamaGateway(ProviderGateway):
                     final["tool_calls"] = tool_calls_result
                 result_holder["message"] = final
                 result_holder["usage"] = stream_usage
+                result_holder["reasoning"] = full_thinking
             except Exception as e:
                 result_holder["error"] = e
             finally:
-                asyncio.run_coroutine_threadsafe(item_queue.put(None), loop)
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                enqueue(None)
 
         import concurrent.futures
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -425,38 +518,41 @@ class OllamaGateway(ProviderGateway):
         # Wait on the asyncio queue without an unbounded block: emit
         # heartbeats while the local server is quiet and fail with
         # StreamIdleTimeout instead of hanging forever on a stalled stream.
-        _get_task = asyncio.ensure_future(item_queue.get())
-        _idle_waited = 0.0
-        while True:
-            _done, _pending = await asyncio.wait({_get_task}, timeout=STREAM_HEARTBEAT_INTERVAL_SECONDS)
-            if not _done:
-                _idle_waited += STREAM_HEARTBEAT_INTERVAL_SECONDS
-                await _dispatch_event(on_event, "heartbeat", {"idle_seconds": _idle_waited})
-                if _idle_waited >= STREAM_IDLE_TIMEOUT_SECONDS:
-                    _get_task.cancel()
-                    executor.shutdown(wait=False)
-                    raise StreamIdleTimeout(
-                        f"Ollama stream idle timeout: no chunk for {STREAM_IDLE_TIMEOUT_SECONDS:.0f}s"
-                    )
-                continue
-            item = _get_task.result()
-            _get_task = asyncio.ensure_future(item_queue.get())
+        _get_task = None
+        try:
+            _get_task = asyncio.create_task(item_queue.get())
             _idle_waited = 0.0
-            if item is None:
+            while True:
+                _done, _pending = await asyncio.wait({_get_task}, timeout=STREAM_HEARTBEAT_INTERVAL_SECONDS)
+                if not _done:
+                    _idle_waited += STREAM_HEARTBEAT_INTERVAL_SECONDS
+                    await _dispatch_event(on_event, "heartbeat", {"idle_seconds": _idle_waited})
+                    if _idle_waited >= STREAM_IDLE_TIMEOUT_SECONDS:
+                        raise StreamIdleTimeout(
+                            f"Ollama stream idle timeout: no chunk for {STREAM_IDLE_TIMEOUT_SECONDS:.0f}s"
+                        )
+                    continue
+                item = _get_task.result()
+                if item is None:
+                    break
+                _get_task = asyncio.create_task(item_queue.get())
+                _idle_waited = 0.0
+                if item["kind"] == "token":
+                    await _dispatch_stream_text(on_token, item["text"])
+                    await _dispatch_event(on_event, "token", {"delta": item["text"]})
+                elif item["kind"] == "event":
+                    ev_type = item["event"]["type"]
+                    ev_data = item["event"].get("data", {})
+                    if ev_type == "reasoning":
+                        await _dispatch_stream_reasoning(on_token, on_event, ev_data.get("delta", ""))
+                    else:
+                        await _dispatch_event(on_event, ev_type, ev_data)
+            await asyncio.wrap_future(future)
+        finally:
+            stopped.set()
+            if _get_task is not None and not _get_task.done():
                 _get_task.cancel()
-                break
-            if item["kind"] == "token":
-                await _dispatch_stream_text(on_token, item["text"])
-                await _dispatch_event(on_event, "token", {"delta": item["text"]})
-            elif item["kind"] == "event":
-                ev_type = item["event"]["type"]
-                ev_data = item["event"].get("data", {})
-                if ev_type == "reasoning":
-                    await _dispatch_stream_reasoning(on_token, on_event, ev_data.get("delta", ""))
-                else:
-                    await _dispatch_event(on_event, ev_type, ev_data)
-
-        await asyncio.get_event_loop().run_in_executor(None, future.result)
+            executor.shutdown(wait=False, cancel_futures=True)
 
         if result_holder["error"]:
             error_msg = str(result_holder["error"]).lower()
@@ -467,14 +563,15 @@ class OllamaGateway(ProviderGateway):
                 or "name cannot be empty" in error_msg
             ):
                 _gateway_debug(self, "gemini-style tool-history error detected in stream, retrying through sanitized non-stream path")
-                executor.shutdown(wait=False)
-                filtered_retry, _ = self._prepare_messages(
+                filtered_retry, _ = await asyncio.to_thread(
+                    self._prepare_messages,
                     messages,
                     include_assistant_tool_calls=False,
                     coerce_tool_messages_to_user=True,
                 )
                 sdk_tools_retry = self._simplify_tools(tools, has_images)
-                response = self.provider.client.chat(
+                response = await asyncio.to_thread(
+                    self.provider.client.chat,
                     model=self.model_name, messages=filtered_retry, tools=sdk_tools_retry,
                 )
                 if not response or "message" not in response:
@@ -483,30 +580,30 @@ class OllamaGateway(ProviderGateway):
                 if not message.get("content") and not message.get("tool_calls"):
                     raise ValueError("Ollama sanitized retry returned empty message with no content or tool calls")
                 retry_usage = _ollama_usage(response)
+                tcs_retry = _normalize_ollama_tool_calls(message.get("tool_calls") or [])
                 return NormalizedMessage(
                     role=message.get("role", "assistant"),
                     content=message.get("content", ""),
-                    tool_calls=message.get("tool_calls", []),
+                    tool_calls=tcs_retry,
                     usage=retry_usage,
+                    finish_reason=_pick(response, "done_reason") or ("tool_calls" if tcs_retry else "stop"),
+                    reasoning=message.get("thinking") or None,
                 )
             if ("support" in error_msg and "image" in error_msg) or "must be a string" in error_msg:
-                executor.shutdown(wait=False)
                 raise ValueError("Model does not support image/media input. Please remove media from your request.") from result_holder["error"]
             if result_holder["error"]:
-                executor.shutdown(wait=False)
                 _err = result_holder["error"]
                 if isinstance(_err, ProviderEndpointError):
                     raise _err
                 raise _to_endpoint_error(_err, self.provider, self.model_name) from _err
 
-        executor.shutdown(wait=False)
-
         msg = result_holder["message"]
-        _tool_calls = msg.get("tool_calls", [])
+        _tool_calls = _normalize_ollama_tool_calls(msg.get("tool_calls", []))
         return NormalizedMessage(
             role=msg.get("role", "assistant"),
             content=msg.get("content", ""),
             tool_calls=_tool_calls,
             usage=result_holder.get("usage"),
             finish_reason=result_holder.get("finish_reason") or ("tool_calls" if _tool_calls else "stop"),
+            reasoning=result_holder.get("reasoning") or None,
         )

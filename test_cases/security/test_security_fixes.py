@@ -1,4 +1,4 @@
-﻿"""
+"""
 Comprehensive Security Test Suite for Logicore
 
 Verifies that known security vulnerabilities have been remediated.

@@ -127,25 +127,7 @@ async def error_rate_stop_hook(ctx: HookContext) -> HookResult:
     return HookResult(action=HookAction.CONTINUE)
 
 
-async def memory_extraction_stop_hook(ctx: HookContext) -> HookResult:
-    """Extract operational memories from the conversation.
-    
-    This hook analyzes the conversation for:
-    - User corrections and preferences
-    - Successful approaches
-    - Failed approaches to avoid
-    
-    Memories are stored in session state for cross-session learning.
-    """
-    # This is a fire-and-forget hook - we just mark that extraction should happen
-    # The actual extraction happens in the background
-    return HookResult(
-        action=HookAction.CONTINUE,
-        metadata={
-            "should_extract_memories": True,
-            "turn_number": ctx.turn_number,
-        }
-    )
+
 
 
 # =============================================================================
@@ -220,7 +202,7 @@ async def tool_output_validation_hook(ctx: HookContext) -> HookResult:
     validation_warnings = []
     
     # Check 1: Tool claims success but content is empty
-    if success and not content.strip() and tool_name in ("read_file", "list_files", "search_files", "fast_grep"):
+    if success and not content.strip() and tool_name in ("read_file", "list_files", "search_files", "search_text"):
         validation_warnings.append(
             f"Tool '{tool_name}' returned success but the content is empty. "
             f"This may indicate the file is empty, the path is wrong, or the search found nothing."
@@ -238,7 +220,7 @@ async def tool_output_validation_hook(ctx: HookContext) -> HookResult:
                 break
     
     # Check 3: File operations should have validated output
-    if tool_name == "create_file" and success:
+    if tool_name == "write_file" and success:
         # Check if content was actually written. tool_args may arrive as a
         # JSON string (raw model arguments) rather than a parsed dict.
         _args = ctx.tool_args
@@ -323,15 +305,6 @@ def register_builtin_hooks(hook_system, enabled: Optional[Dict[str, bool]] = Non
         priority=110,
         enabled=enabled.get("error_rate_stop", True),
         description="Monitor error rates and warn if too high",
-    )
-    
-    hook_system.add_hook(
-        name="memory_extraction_stop",
-        hook_point=HookPoint.AFTER_TURN,
-        hook_fn=memory_extraction_stop_hook,
-        priority=200,
-        enabled=enabled.get("memory_extraction_stop", True),
-        description="Extract operational memories from conversation",
     )
     
     # Tool execution hooks

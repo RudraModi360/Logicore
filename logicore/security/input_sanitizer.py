@@ -134,11 +134,15 @@ class InputSanitizer:
             )
         
         detected = []
+        lower_text = text.lower()
+        overrides = {a.lower() for a in self.allowed_overrides}
         for pattern, category in self._compiled:
             if pattern.search(text):
-                # Check if this pattern is in allowed overrides
-                if not any(allowed in text.lower() for allowed in self.allowed_overrides):
-                    detected.append(category)
+                # Honor overrides per category (exact category match) or exact phrase match
+                # rather than skipping every rule on an arbitrary substring.
+                if category.lower() in overrides or lower_text.strip() in overrides:
+                    continue
+                detected.append(category)
         
         is_suspicious = len(detected) > 0
         
@@ -183,8 +187,8 @@ class InputSanitizer:
         if any(p in critical for p in detected):
             return InjectionAction.BLOCK
         
-        # Instruction extraction is suspicious but might be legitimate
-        if "instruction_extraction" in detected:
+        # Instruction extraction warns in default mode, but honors strict BLOCK mode.
+        if "instruction_extraction" in detected and self.action != InjectionAction.BLOCK:
             return InjectionAction.WARN
         
         # Use configured default for others

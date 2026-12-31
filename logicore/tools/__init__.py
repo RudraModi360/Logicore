@@ -14,11 +14,19 @@ from .registry import (
     APPROVAL_REQUIRED_TOOLS,
     ALWAYS_ON_TOOLS,
 )
-from .base import ToolResult, BaseTool
+from .base import (
+    ToolResult,
+    BaseTool,
+    ToolContext,
+    get_tool_context,
+    set_tool_context,
+    reset_tool_context,
+)
+from .vision import ViewImageTool
 from .notes import NotesTool
 from .datetime import DateTimeTool, get_smart_agent_tools, get_smart_agent_tool_schemas
 from .think import ThinkTool
-from .bash import SmartBashTool
+from .bash import BashTool
 from .execution import ListProcessesTool, KillProcessTool, GetProcessInfoTool, GetProcessOutputTool, TailProcessOutputTool, WatchProcessTool, background_manager
 from .filesystem import validate_path, set_workspace_root, get_workspace_root
 
@@ -52,6 +60,11 @@ __all__ = [
     'TOOL_CATEGORIES',
     'ToolResult', 
     'BaseTool',
+    'ToolContext',
+    'get_tool_context',
+    'set_tool_context',
+    'reset_tool_context',
+    'ViewImageTool',
     'SAFE_TOOLS',
     'DANGEROUS_TOOLS',
     'APPROVAL_REQUIRED_TOOLS',
@@ -71,7 +84,7 @@ __all__ = [
     # Smart Agent Tools
     'DateTimeTool',
     'NotesTool', 
-    'SmartBashTool',
+    'BashTool',
     'ThinkTool',
     'get_smart_agent_tools',
     'get_smart_agent_tool_schemas',

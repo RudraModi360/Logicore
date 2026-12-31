@@ -17,6 +17,7 @@ _BLOCKED_IP_NETWORKS = [
     ipaddress.ip_network('10.0.0.0/8'),       # Private Class A
     ipaddress.ip_network('172.16.0.0/12'),     # Private Class B
     ipaddress.ip_network('192.168.0.0/16'),    # Private Class C
+    ipaddress.ip_network('100.64.0.0/10'),    # Carrier-grade NAT (RFC 6598)
     ipaddress.ip_network('169.254.0.0/16'),    # Link-local (AWS metadata)
     ipaddress.ip_network('::1/128'),            # IPv6 loopback
     ipaddress.ip_network('fc00::/7'),           # IPv6 private
@@ -36,34 +37,67 @@ _BLOCKED_URL_PATTERNS = [
 _ALLOWED_SCHEMES = {'http', 'https'}
 
 
+_MAX_FETCH_BYTES = 5 * 1024 * 1024
+
+
+def _is_disallowed_ip(ip_obj) -> bool:
+    """True when an IP (including IPv4-mapped IPv6) is non-public/internal."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+    for network in _BLOCKED_IP_NETWORKS:
+        if ip_obj in network:
+            return True
+    return False
+
+
 def _validate_url_safety(url: str) -> tuple[bool, str]:
-    """Validate URL is safe to fetch (no SSRF). Returns (is_valid, error)."""
+    """Validate URL is safe to fetch (SSRF-hardened, fail-closed). Returns (is_valid, error)."""
     try:
         parsed = urlparse(url)
     except Exception:
         return False, "Invalid URL format"
 
-    # Check scheme
     if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
         return False, f"URL scheme '{parsed.scheme}' not allowed. Only http/https permitted."
 
-    # Check blocked patterns in hostname
-    hostname = parsed.hostname or ''
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return False, "URL missing hostname"
+
     for pattern in _BLOCKED_URL_PATTERNS:
-        if pattern in hostname:
+        if hostname == pattern or hostname.endswith("." + pattern) or pattern in hostname:
             return False, f"URL contains blocked hostname pattern: {pattern}"
 
-    # Check if hostname resolves to private/internal IP
+    # Check literal IPs directly (incl. IPv4-mapped IPv6 like ::ffff:127.0.0.1)
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+        if _is_disallowed_ip(literal_ip):
+            return False, f"URL targets disallowed IP: {literal_ip}"
+        return True, ""
+    except ValueError:
+        pass
+
+    # Resolve DNS and fail closed on lookup/parse failure
     try:
         import socket
         addrinfos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC)
-        for family, _, _, _, sockaddr in addrinfos:
-            ip = ipaddress.ip_address(sockaddr[0])
-            for network in _BLOCKED_IP_NETWORKS:
-                if ip in network:
-                    return False, f"URL resolves to internal IP: {ip}"
-    except (socket.gaierror, ValueError):
-        pass  # DNS resolution failed - still allow the attempt
+        if not addrinfos:
+            return False, f"DNS resolution returned no addresses for {hostname}"
+        for _family, _, _, _, sockaddr in addrinfos:
+            ip_obj = ipaddress.ip_address(sockaddr[0])
+            if _is_disallowed_ip(ip_obj):
+                return False, f"URL resolves to internal/disallowed IP: {ip_obj}"
+    except (socket.gaierror, ValueError, OSError) as exc:
+        return False, f"DNS resolution failed for {hostname}: {exc}"
 
     return True, ""
 
@@ -78,6 +112,8 @@ class WebSearchParams(BaseModel):
 
 class UrlFetchParams(BaseModel):
     url: str = Field(..., max_length=2048, description='URL to fetch content from.')
+    offset_chars: int = Field(0, description='Starting character offset for paginating long pages.', ge=0)
+    limit_chars: Optional[int] = Field(None, description='Maximum characters to return per page.', ge=200, le=50000)
 
 class ImageSearchParams(BaseModel):
     query: str = Field(..., description='Search query for images.')
@@ -116,8 +152,8 @@ def extract_text_from_html(html: str, max_chars: int = 3000) -> str:
 
 
 def fetch_page_content(url: str, max_chars: int = 3000) -> Optional[str]:
-    """Fetch and extract text content from a URL with SSRF protection."""
-    is_valid, err = _validate_url_safety(url)
+    """Fetch and extract text content from a URL with SSRF & size protection."""
+    is_valid, _err = _validate_url_safety(url)
     if not is_valid:
         return None
 
@@ -125,11 +161,23 @@ def fetch_page_content(url: str, max_chars: int = 3000) -> Optional[str]:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         }
-        response = requests.get(url, timeout=10, headers=headers, allow_redirects=False)
-        response.raise_for_status()
-        
-        # Validate redirect targets if any (shouldn't happen with allow_redirects=False)
-        return extract_text_from_html(response.text, max_chars)
+        with requests.get(
+            url, timeout=10, headers=headers, allow_redirects=False, stream=True
+        ) as response:
+            response.raise_for_status()
+            chunks = []
+            received = 0
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                received += len(chunk)
+                if received > _MAX_FETCH_BYTES:
+                    chunks.append(chunk[: max(0, _MAX_FETCH_BYTES - (received - len(chunk)))])
+                    break
+                chunks.append(chunk)
+            encoding = response.encoding or "utf-8"
+            html_text = b"".join(chunks).decode(encoding, errors="replace")
+        return extract_text_from_html(html_text, max_chars)
     except Exception:
         return None
 
@@ -144,6 +192,12 @@ class WebSearchTool(BaseTool):
         "(title, URL, full text/highlights, author, and publish date for each result)."
     )
     args_schema = WebSearchParams
+
+    def is_read_only(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
 
     EXA_SEARCH_URL = "https://api.exa.ai/search"
 
@@ -240,19 +294,70 @@ class WebSearchTool(BaseTool):
 
 class UrlFetchTool(BaseTool):
     name = "url_fetch"
-    description = "Fetch and extract text content from a URL. Returns clean text, not raw HTML."
+    description = "Fetch and extract text content from a URL with pagination and spill-to-disk for long pages."
     args_schema = UrlFetchParams
 
-    def run(self, url: str) -> ToolResult:
+    def is_read_only(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    def run(self, url: str, offset_chars: int = 0, limit_chars: Optional[int] = None) -> ToolResult:
         is_valid, err = _validate_url_safety(url)
         if not is_valid:
             return ToolResult(success=False, error=err)
 
-        content = fetch_page_content(url, max_chars=5000)
-        if content:
-            return ToolResult(success=True, content=content)
-        else:
+        content = fetch_page_content(url, max_chars=200_000)
+        if not content:
             return ToolResult(success=False, error="Failed to fetch or parse URL.")
+
+        from .base import get_tool_context
+        tctx = get_tool_context()
+        ctx_cap = int(getattr(tctx, "cap", 0) or 0) if tctx is not None else 0
+        default_cap = max(1200, min(8000, ctx_cap)) if ctx_cap else 8000
+        page_cap = int(limit_chars) if limit_chars else default_cap
+        off = max(0, int(offset_chars or 0))
+        total = len(content)
+
+        spill_path = None
+        if total > page_cap and tctx is not None and getattr(tctx, "session_store", None) is not None:
+            try:
+                import hashlib
+                spill_dir = getattr(tctx.session_store, "spill_dir", None)
+                if spill_dir:
+                    os.makedirs(spill_dir, exist_ok=True)
+                    digest = hashlib.sha1(url.encode("utf-8", "replace")).hexdigest()[:12]
+                    candidate = os.path.join(spill_dir, f"url_{digest}.txt")
+                    with open(candidate, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                    spill_path = candidate
+            except Exception:
+                spill_path = None
+
+        if off >= total:
+            return ToolResult(
+                success=True,
+                content=f"[url_fetch {url} | offset_chars={off} is past end ({total} total chars)]",
+                meta={"url": url, "total_chars": total, "offset_chars": off, "spill": spill_path},
+            )
+
+        chunk = content[off:off + page_cap]
+        end_off = off + len(chunk)
+        meta: Dict[str, Any] = {
+            "url": url,
+            "total_chars": total,
+            "offset_chars": off,
+            "end_chars": end_off,
+        }
+        if spill_path:
+            meta["spill"] = spill_path
+        if off > 0 or end_off < total:
+            nxt = f" | next: offset_chars={end_off}" if end_off < total else ""
+            sp = f" | full={spill_path}" if spill_path else ""
+            header = f"[url_fetch {url} | chars {off}-{end_off} of {total}{nxt}{sp}]"
+            return ToolResult(success=True, content=f"{header}\n{chunk}", meta=meta)
+        return ToolResult(success=True, content=chunk, meta=meta)
 
 
 class ImageSearchTool(BaseTool):
@@ -268,6 +373,12 @@ class ImageSearchTool(BaseTool):
         "the response. Returns image URLs with thumbnails and titles for inline rendering."
     )
     args_schema = ImageSearchParams
+
+    def is_read_only(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
+
+    def is_concurrency_safe(self, args: Optional[Dict[str, Any]] = None) -> bool:
+        return True
 
     EXA_SEARCH_URL = "https://api.exa.ai/search"
 
@@ -335,21 +446,29 @@ class ImageSearchTool(BaseTool):
             lines.append('<div class="inline-images-gallery">')
             
             for i, img in enumerate(results, 1):
-                # HTML-escape all values to prevent XSS
-                safe_url = html_mod.escape(img["url"], quote=True)
-                safe_thumb = html_mod.escape(img["thumbnail"], quote=True)
+                raw_url = str(img.get("url") or "")
+                raw_thumb = str(img.get("thumbnail") or "")
+                # Allow strictly http/https URLs to block javascript:/data: schemes.
+                url_ok = raw_url.lower().startswith(("http://", "https://"))
+                thumb_ok = raw_thumb.lower().startswith(("http://", "https://"))
+                if not url_ok or not thumb_ok:
+                    continue
+                safe_url = html_mod.escape(raw_url, quote=True)
+                safe_thumb = html_mod.escape(raw_thumb, quote=True)
                 safe_title = html_mod.escape(img["title"][:50])
-                safe_title_full = html_mod.escape(img["title"])
+                safe_title_full = html_mod.escape(img["title"], quote=True)
                 safe_source = html_mod.escape(img["source"])
 
-                lines.append(f'<figure class="inline-image-item" data-index="{i}" onclick="window.open(\'{safe_url}\', \'_blank\')">')
+                lines.append(f'<figure class="inline-image-item" data-index="{i}">')
+                lines.append(f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer">')
                 lines.append(f'<img src="{safe_thumb}" data-full-url="{safe_url}" alt="{safe_title_full}" loading="lazy" />')
-                lines.append(f'<figcaption>')
+                lines.append('</a>')
+                lines.append('<figcaption>')
                 lines.append(f'<span class="image-title">{safe_title}{"..." if len(img["title"]) > 50 else ""}</span>')
                 if img["source"]:
                     lines.append(f'<span class="image-source">{safe_source}</span>')
-                lines.append(f'</figcaption>')
-                lines.append(f'</figure>')
+                lines.append('</figcaption>')
+                lines.append('</figure>')
             
             lines.append('</div>')
             

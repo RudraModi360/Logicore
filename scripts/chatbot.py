@@ -27,17 +27,11 @@ from logicore.tools import (
     execute_tool
 )
 from logicore.document import get_handler, BaseDocumentHandler
-from logicore.session import SessionManager
 from logicore.telemetry import TelemetryTracker
-from logicore.runtime.context.token_estimator import estimate_tokens
-from logicore.runtime.context.token_budget import TokenBudget
+from logicore.runtime.context.token_estimator import estimate_tokens, get_model_context_window
 from logicore.gateway import ProviderGateway
 from logicore.skills import Skill, SkillLoader
-from logicore.stream.events import StreamEventType
-from logicore.utils.colors import (
-    error as _err_color, tool_call as _tc_color, tool_result as _tr_color,
-    DIM, RESET, GRAY,
-)
+from logicore.stream import make_console_stream_handler
 
 
 BANNER = """
@@ -121,49 +115,7 @@ Providers:
 """
 
 
-def make_stream_handler():
-    """Returns an on_event callback that prints streaming events nicely."""
-    in_thinking = [False]
 
-    def on_event(ev):
-        if ev.type == StreamEventType.TOKEN:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.REASONING:
-            if not in_thinking[0]:
-                print(GRAY, end="", flush=True)
-                in_thinking[0] = True
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_START:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            name = ev.data.get("name", "?")
-            args = ev.data.get("args", {})
-            print(f"\n{_tc_color(name)}({json.dumps(args)[:100]})", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_END:
-            preview = str(ev.data.get("preview", ""))[:120]
-            print(f" {_tr_color(ev.data.get('success'), preview)}", flush=True)
-        elif ev.type == StreamEventType.TOOL_OUTPUT:
-            stream = ev.data.get("stream", "stdout")
-            line = ev.data.get("line", "")
-            if stream == "stderr":
-                print(f"{DIM}[stderr]{RESET} {line}", flush=True)
-            else:
-                print(line, flush=True)
-        elif ev.type == StreamEventType.ERROR:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(f"\n{_err_color('[error]')} {ev.data.get('message')}", flush=True)
-        elif ev.type == StreamEventType.DONE:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-
-    return on_event
 
 
 class Sandbox:
@@ -189,8 +141,9 @@ class Sandbox:
 
     def _resolve(self, name: str) -> str:
         self._ensure()
-        safe = os.path.normpath(os.path.join(self.sandbox_dir, name))
-        if not safe.startswith(self.sandbox_dir):
+        real_root = os.path.realpath(self.sandbox_dir)
+        safe = os.path.realpath(os.path.join(real_root, name))
+        if os.path.commonpath([real_root, safe]) != real_root:
             raise ValueError("Path traversal not allowed")
         return safe
 
@@ -200,7 +153,8 @@ class Sandbox:
         for entry in os.scandir(path):
             kind = "d" if entry.is_dir() else "f"
             size = entry.stat().st_size if entry.is_file() else 0
-            entries.append(f"  {'[DIR]' if kind == 'd' else '[FIL]:<6'} {entry.name}  ({size} bytes)")
+            label = "[DIR]" if kind == "d" else "[FIL]"
+            entries.append(f"  {label:<6} {entry.name}  ({size} bytes)")
         return "\n".join(entries) if entries else "(empty)"
 
     def cat_file(self, name: str) -> str:
@@ -311,7 +265,7 @@ class Chatbot:
 
     # Tools that access the filesystem or execute system commands
     SANDBOX_SENSITIVE_TOOLS = {
-        "read_file", "write_file", "edit_file", "create_file", "delete_file",
+        "read_file", "write_file", "edit_file", "delete_file",
         "bash", "git_command",
         "read_document", "convert_document",
     }
@@ -513,22 +467,17 @@ class Chatbot:
 
     def _init_subsystems(self):
         try:
-            self.session_mgr = SessionManager()
-            print(f"[Init] SessionManager OK")
-        except Exception as e:
-            print(f"[Init] SessionManager: {e}")
-
-        try:
             self.telemetry = TelemetryTracker(enabled=True)
             print(f"[Init] TelemetryTracker OK")
         except Exception as e:
             print(f"[Init] TelemetryTracker: {e}")
 
         try:
-            self.token_budget = TokenBudget(model_name=self.model_name)
-            print(f"[Init] TokenBudget OK (window: {self.token_budget.context_window})")
+            self.context_window = get_model_context_window(self.model_name)
+            print(f"[Init] Context window OK (window: {self.context_window})")
         except Exception as e:
-            print(f"[Init] TokenBudget: {e}")
+            self.context_window = 128000
+            print(f"[Init] Context window fallback: {e}")
 
         print(f"[Init] Registry has {len(registry._tools)} tools loaded")
         print(f"[Init] SAFE_TOOLS: {len(SAFE_TOOLS)}, DANGEROUS_TOOLS: {len(DANGEROUS_TOOLS)}")
@@ -543,9 +492,9 @@ class Chatbot:
         if not sandbox_dir:
             return True
         try:
-            abs_path = os.path.abspath(path)
-            sandbox_abs = os.path.abspath(sandbox_dir)
-            return not abs_path.startswith(sandbox_abs)
+            real_path = os.path.realpath(path)
+            real_sandbox = os.path.realpath(sandbox_dir)
+            return os.path.commonpath([real_sandbox, real_path]) != real_sandbox
         except Exception:
             return True
 
@@ -577,12 +526,13 @@ class Chatbot:
     def _is_path_trusted(self, path: str) -> bool:
         """Check if a local path is in the trusted list."""
         try:
-            abs_path = os.path.abspath(path)
+            real_path = os.path.realpath(path)
         except Exception:
             return False
         for trusted in self.sandbox_trusted_paths:
             try:
-                if abs_path.startswith(os.path.abspath(trusted)):
+                real_trusted = os.path.realpath(trusted)
+                if os.path.commonpath([real_trusted, real_path]) == real_trusted:
                     return True
             except Exception:
                 continue
@@ -634,15 +584,15 @@ class Chatbot:
         elif choice == "a":
             for p in local_paths:
                 try:
-                    abs_p = os.path.abspath(p)
-                    if abs_p not in [os.path.abspath(t) for t in self.sandbox_trusted_paths]:
-                        self.sandbox_trusted_paths.append(abs_p)
-                        print(f"  [Trusted] {abs_p}")
+                    real_p = os.path.realpath(p)
+                    if real_p not in [os.path.realpath(t) for t in self.sandbox_trusted_paths]:
+                        self.sandbox_trusted_paths.append(real_p)
+                        print(f"  [Trusted] {real_p}")
                 except Exception:
                     pass
-            # Trusting a path is a session-level grant: don't re-prompt this
-            # tool for the rest of the session.
-            return ApprovalDecision.ALLOW_SESSION
+            # Trust ONLY the explicitly added paths — do NOT return ALLOW_SESSION
+            # (which sets _session_allow_all and bypasses sandbox prompts globally).
+            return True
         elif choice == "q":
             self.sandbox_deny_all_local = True
             print("  [Session] All local access denied for this session.")
@@ -786,14 +736,11 @@ class Chatbot:
         if text:
             est = estimate_tokens(text)
             return f"Token estimate for '{text[:50]}...': ~{est} tokens"
-        budget = self.token_budget.get_status()
+        window = getattr(self, "context_window", get_model_context_window(self.model_name))
         return (
-            f"\n--- Token Budget ---\n"
-            f"  Model: {budget['model']}\n"
-            f"  Context window: {budget['context_window']}\n"
-            f"  Used: {budget['used']}\n"
-            f"  Remaining: {budget['remaining']}\n"
-            f"  Usage: {budget['usage_percent']}%\n"
+            f"\n--- Token Window ---\n"
+            f"  Model: {self.model_name}\n"
+            f"  Context window: {window}\n"
         )
 
     async def _execute_tool_test(self, tool_name: str) -> str:
@@ -808,7 +755,7 @@ class Chatbot:
             "read_file": {"file_path": os.path.abspath(__file__)},
             "list_files": {"directory": "."},
             "search_files": {"pattern": "*.py", "directory": "."},
-            "fast_grep": {"pattern": "class", "include": "*.py", "directory": "."},
+            "search_text": {"keyword": "class", "file_pattern": "*.py", "directory": "."},
             "web_search": {"query": "Python programming language"},
             "url_fetch": {"url": "https://example.com"},
             "bash": {"command": "echo 'hello from logicore'"},
@@ -1061,7 +1008,7 @@ class Chatbot:
             prompt_tag = " [sandbox]" if self.sandbox_active else ""
             print(f"\nAgent{prompt_tag}: ", end="", flush=True)
             try:
-                _on_event = make_stream_handler()
+                _on_event = make_console_stream_handler()
                 run = await self.agent.stream_run(
                     effective_input,
                     session_id=self.session_id,
@@ -1610,63 +1557,56 @@ class Chatbot:
     # --- Inline Function Parser ---
 
     def _parse_inline_function(self, text: str) -> Callable:
-        """Parse a one-line function definition and return a callable.
-        
-        Uses AST-based safe parsing instead of exec() to prevent code injection.
-        Only allows simple function definitions and lambda expressions.
+        """Parse a safe constant/arithmetic expression into a zero-arg callable.
+
+        Strictly avoids ``eval()`` and ``exec()`` (and attribute/call traversal)
+        to eliminate Python object-graph sandbox escapes.
         """
         import ast
+        import operator
+
         text = text.strip()
+        if text.startswith(("def ", "async def ")):
+            raise ValueError(
+                "Inline 'def' execution is disabled for security. "
+                "Define the tool in a Python file and import/register it instead."
+            )
 
-        # Whitelist of allowed AST node types for safe evaluation
-        _SAFE_NODES = (
-            ast.Expression, ast.Call, ast.Name, ast.Attribute,
-            ast.Constant, ast.Num, ast.Str, ast.BinOp, ast.UnaryOp,
-            ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
-            ast.USub, ast.UAdd,
-            ast.List, ast.Tuple, ast.Dict, ast.Set,
-            ast.keyword, ast.Index, ast.Slice,
-        )
+        _BIN_OPS = {
+            ast.Add: operator.add,
+            ast.Sub: operator.sub,
+            ast.Mult: operator.mul,
+            ast.Div: operator.truediv,
+            ast.FloorDiv: operator.floordiv,
+            ast.Mod: operator.mod,
+        }
+        _UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 
-        def _validate_ast_safe(node):
-            """Recursively check AST only contains safe nodes."""
-            for child in ast.walk(node):
-                if not isinstance(child, _SAFE_NODES):
-                    raise ValueError(f"Unsafe AST node type: {type(child).__name__}")
-            return True
+        def _eval_node(node: ast.AST) -> Any:
+            if isinstance(node, ast.Constant):
+                return node.value
+            if isinstance(node, ast.List):
+                return [_eval_node(e) for e in node.elts]
+            if isinstance(node, ast.Tuple):
+                return tuple(_eval_node(e) for e in node.elts)
+            if isinstance(node, ast.Set):
+                return {_eval_node(e) for e in node.elts}
+            if isinstance(node, ast.Dict):
+                return {_eval_node(k): _eval_node(v) for k, v in zip(node.keys, node.values)}
+            if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+                return _UNARY_OPS[type(node.op)](_eval_node(node.operand))
+            if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+                left = _eval_node(node.left)
+                right = _eval_node(node.right)
+                return _BIN_OPS[type(node.op)](left, right)
+            raise ValueError(f"Unsafe or unsupported AST node type: {type(node).__name__}")
 
-        if text.startswith("def ") or text.startswith("async def "):
-            try:
-                tree = ast.parse(text, mode='exec')
-                _validate_ast_safe(tree)
-            except (SyntaxError, ValueError) as e:
-                raise ValueError(f"Unsafe or invalid function definition: {e}")
-
-            namespace = {}
-            try:
-                code = compile(text, "<addtool>", "exec")
-                exec(code, {"__builtins__": {}}, namespace)
-            except Exception as e:
-                raise ValueError(f"Failed to compile function: {e}")
-
-            candidates = [v for k, v in namespace.items() if callable(v) and not k.startswith("_")]
-            if not candidates:
-                raise ValueError("No callable found in function definition.")
-            return candidates[0]
-        else:
-            # Treat as expression - validate as safe AST first
-            try:
-                tree = ast.parse(text, mode='eval')
-                _validate_ast_safe(tree)
-            except (SyntaxError, ValueError) as e:
-                raise ValueError(f"Unsafe or invalid expression: {e}")
-
-            # Build a safe lambda from the validated expression
-            try:
-                safe_fn = eval(compile(tree, "<addtool>", "eval"), {"__builtins__": {}})
-                return lambda: safe_fn
-            except Exception as e:
-                raise ValueError(f"Failed to evaluate expression: {e}")
+        try:
+            tree = ast.parse(text, mode="eval")
+            value = _eval_node(tree.body)
+            return lambda: value
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError) as e:
+            raise ValueError(f"Unsafe or invalid expression: {e}")
 
 
 async def main():

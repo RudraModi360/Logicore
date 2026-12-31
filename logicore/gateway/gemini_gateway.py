@@ -203,6 +203,29 @@ class GeminiGateway(ProviderGateway):
 
         contents = []
         system_instruction = None
+        deferred_tool_images: List[tuple] = []
+
+        def _flush_deferred_gemini_images(target_parts: Optional[List[Any]] = None) -> None:
+            if not deferred_tool_images:
+                return
+            total = len(deferred_tool_images)
+            flush_parts: List[Any] = [
+                types.Part.from_text(text="[Image(s) returned by the tool call(s) above, in call order]")
+            ]
+            for idx, (cid, img_name, mime_type, data) in enumerate(deferred_tool_images, 1):
+                label = f"[Image {idx}/{total}"
+                if cid:
+                    label += f" — call_id={cid}"
+                if img_name:
+                    label += f" — {img_name}"
+                label += "]"
+                flush_parts.append(types.Part.from_text(text=label))
+                flush_parts.append(types.Part.from_bytes(data=data, mime_type=mime_type))
+            deferred_tool_images.clear()
+            if target_parts is not None:
+                target_parts[:0] = flush_parts
+            else:
+                contents.append(types.Content(role="user", parts=flush_parts))
 
         for msg in messages:
             role = msg.get("role")
@@ -210,21 +233,25 @@ class GeminiGateway(ProviderGateway):
             tool_calls = msg.get("tool_calls")
 
             if role == "system":
+                part_text = ""
                 if isinstance(raw_content, str):
-                    system_instruction = raw_content
+                    part_text = raw_content
                 elif isinstance(raw_content, list):
                     texts = [p.get("text", "") for p in raw_content if p.get("type") == "text"]
-                    system_instruction = " ".join(texts)
+                    part_text = " ".join(texts)
+                if part_text:
+                    system_instruction = f"{system_instruction}\n\n{part_text}" if system_instruction else part_text
                 continue
 
-            # Replay assistant messages with a dummy thought signature so the
-            # API skips its (impossible-to-satisfy) signature validation. Only
-            # the first function-call part of a turn needs the signature; extra
-            # signatures on parallel calls are rejected, so we attach it to the
-            # first tool call only.
+            if role != "tool" and deferred_tool_images:
+                if role != "user":
+                    _flush_deferred_gemini_images(None)
+
+            # Replay assistant messages with preserved real thought signature (or
+            # Gemini's documented skip sentinel only when no signature exists).
             parts = []
 
-            if raw_content:
+            if role != "tool" and raw_content:
                 text_content, images = extract_content(raw_content)
                 if text_content:
                     parts.append(types.Part.from_text(text=text_content))
@@ -232,7 +259,11 @@ class GeminiGateway(ProviderGateway):
                     if img["data"] and img["mime_type"]:
                         parts.append(types.Part.from_bytes(data=img["data"], mime_type=img["mime_type"]))
 
+            if role == "user" and deferred_tool_images:
+                _flush_deferred_gemini_images(parts)
+
             if role == "assistant" and tool_calls:
+                msg_sig = msg.get("thought_signature")
                 for idx, tc in enumerate(tool_calls):
                     func_data = tc.get("function", {})
                     name = func_data.get("name")
@@ -245,19 +276,45 @@ class GeminiGateway(ProviderGateway):
                     else:
                         args = args_raw or {}
                     part = types.Part(function_call=types.FunctionCall(name=name, args=args))
-                    if idx == 0:
+                    tc_sig = tc.get("thought_signature") or (msg_sig if idx == 0 else None)
+                    if isinstance(tc_sig, str):
+                        import base64 as _b64
+                        try:
+                            tc_sig = _b64.b64decode(tc_sig)
+                        except Exception:
+                            tc_sig = tc_sig.encode("utf-8", errors="ignore")
+                    if tc_sig:
+                        part.thought_signature = tc_sig
+                    elif idx == 0:
                         part.thought_signature = self.DUMMY_THOUGHT_SIGNATURE
                     parts.append(part)
 
             if role == "tool":
                 name = msg.get("name")
-                if not name and msg.get("tool_call_id"):
-                    tid = msg["tool_call_id"]
-                    if tid.startswith("call_"):
-                        name = tid[5:]
+                call_id = str(msg.get("tool_call_id") or "")
+                if not name and call_id.startswith("call_"):
+                    name = call_id[5:]
 
                 tool_content = msg.get("content")
-                if isinstance(tool_content, str):
+                if isinstance(tool_content, list):
+                    text_chunks: List[str] = []
+                    for part in tool_content:
+                        if isinstance(part, dict) and (
+                            part.get("type") in ("image_url", "image") or "image_url" in part
+                        ):
+                            _txt, parsed_imgs = extract_content([part])
+                            img_name = str(part.get("_image_name") or "").strip()
+                            for img in parsed_imgs:
+                                if img.get("data") and img.get("mime_type"):
+                                    deferred_tool_images.append(
+                                        (call_id, img_name, img["mime_type"], img["data"])
+                                    )
+                        elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                            text_chunks.append(part["text"])
+                        elif isinstance(part, str):
+                            text_chunks.append(part)
+                    resp_dict = {"result": "\n".join(text_chunks).strip() or "(image attached below)"}
+                elif isinstance(tool_content, str):
                     try:
                         resp_dict = json.loads(tool_content)
                         if not isinstance(resp_dict, dict):
@@ -265,7 +322,7 @@ class GeminiGateway(ProviderGateway):
                     except Exception:
                         resp_dict = {"result": tool_content}
                 else:
-                    resp_dict = tool_content or {}
+                    resp_dict = tool_content if isinstance(tool_content, dict) else {"result": str(tool_content or "")}
 
                 contents.append(types.Content(
                     role="tool",
@@ -277,6 +334,9 @@ class GeminiGateway(ProviderGateway):
                 contents.append(types.Content(role="user", parts=parts))
             elif role == "assistant" and parts:
                 contents.append(types.Content(role="model", parts=parts))
+
+        if deferred_tool_images:
+            _flush_deferred_gemini_images(None)
 
         return contents, system_instruction
 
@@ -300,25 +360,43 @@ class GeminiGateway(ProviderGateway):
         return [types.Tool(function_declarations=decls)] if decls else None
 
     def _parse_response(self, response) -> NormalizedMessage:
+        import base64 as _b64
         content = ""
+        reasoning = ""
         tool_calls = []
+        first_sig: Optional[bytes] = None
+        finish_reason = None
 
-        if response.candidates and response.candidates[0].content:
-            for part in response.candidates[0].content.parts:
-                if part.text:
-                    content += part.text
-                if part.function_call:
-                    fc = part.function_call
-                    tool_calls.append({
-                        "id": f"call_{fc.name}",
-                        "type": "function",
-                        "function": {
-                            "name": fc.name,
-                            "arguments": json.dumps(fc.args) if fc.args else "{}",
-                        },
-                    })
+        if response.candidates:
+            cand = response.candidates[0]
+            if getattr(cand, "finish_reason", None):
+                finish_reason = str(cand.finish_reason)
+            if cand.content:
+                for part_idx, part in enumerate(cand.content.parts or ()):
+                    if getattr(part, "thought", False) and getattr(part, "text", None):
+                        reasoning += part.text
+                        continue
+                    if part.text:
+                        content += part.text
+                    if part.function_call:
+                        fc = part.function_call
+                        sig = getattr(part, "thought_signature", None)
+                        if sig is not None and first_sig is None:
+                            first_sig = sig if isinstance(sig, bytes) else bytes(sig)
+                        tc_entry = {
+                            "id": getattr(fc, "id", None) or f"call_{fc.name}_{part_idx}",
+                            "type": "function",
+                            "function": {
+                                "name": fc.name,
+                                "arguments": json.dumps(fc.args) if fc.args else "{}",
+                            },
+                        }
+                        if sig is not None:
+                            sig_bytes = sig if isinstance(sig, bytes) else bytes(sig)
+                            tc_entry["thought_signature"] = _b64.b64encode(sig_bytes).decode("ascii")
+                        tool_calls.append(tc_entry)
 
-        if not content and not tool_calls:
+        if not content and not tool_calls and not reasoning:
             sdk_text = getattr(response, "text", None)
             if sdk_text:
                 content = sdk_text
@@ -332,10 +410,6 @@ class GeminiGateway(ProviderGateway):
             candidates = getattr(um, "candidates_token_count", None) or 0
             cached = getattr(um, "cached_content_token_count", None) or 0
             total = getattr(um, "total_token_count", None) or 0
-            # thoughts_token_count = billed thinking output. candidates alone
-            # EXCLUDES it (unlike OpenAI where completion_tokens includes
-            # reasoning), so fold it into completion to keep
-            # total == prompt + completion consistent with the API dashboard.
             thoughts = getattr(um, "thoughts_token_count", None) or 0
             usage = {"prompt_tokens": prompt, "completion_tokens": candidates + thoughts, "total_tokens": total}
             if cached:
@@ -343,18 +417,33 @@ class GeminiGateway(ProviderGateway):
             if thoughts:
                 usage["output_tokens_details"] = {"reasoning_tokens": thoughts}
 
-        return NormalizedMessage(role="assistant", content=content, tool_calls=tool_calls, usage=usage)
+        return NormalizedMessage(
+            role="assistant",
+            content=content,
+            tool_calls=tool_calls,
+            usage=usage,
+            finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"),
+            reasoning=reasoning or None,
+            thought_signature=first_sig,
+        )
 
-    async def chat(self, messages, tools=None, max_tokens=None) -> NormalizedMessage:
+    async def chat(
+        self, messages, tools=None, max_tokens=None,
+        temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         from google.genai import types
 
-        contents, system_instruction = self._build_contents(messages)
+        contents, system_instruction = await asyncio.to_thread(self._build_contents, messages)
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             tools=self._build_tools(tools),
         )
         if max_tokens:
             config.max_output_tokens = max_tokens
+        if temperature is not None:
+            config.temperature = temperature
+        if stop:
+            config.stop_sequences = stop
 
         # Add cached content if available
         if self._cached_content_name:
@@ -363,7 +452,8 @@ class GeminiGateway(ProviderGateway):
         _gateway_debug(self, f"chat request: messages={len(messages)}, tools={len(tools) if tools else 0}, cached_content={self._cached_content_name}")
 
         try:
-            response = self.provider.client.models.generate_content(
+            response = await asyncio.to_thread(
+                self.provider.client.models.generate_content,
                 model=self.model_name, contents=contents, config=config,
             )
             
@@ -379,18 +469,26 @@ class GeminiGateway(ProviderGateway):
                 raise ValueError(f"Gemini returned empty response. Original: {error_msg}")
             raise _to_endpoint_error(e, self.provider, self.model_name) from e
 
-    async def chat_stream(self, messages, tools=None, on_token=None, on_event=None, max_tokens=None) -> NormalizedMessage:
+    async def chat_stream(
+        self, messages, tools=None, on_token=None, on_event=None, max_tokens=None,
+        temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         from google.genai import types
+        import base64 as _b64
         import queue
         import threading
 
-        contents, system_instruction = self._build_contents(messages)
+        contents, system_instruction = await asyncio.to_thread(self._build_contents, messages)
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             tools=self._build_tools(tools),
         )
         if max_tokens:
             config.max_output_tokens = max_tokens
+        if temperature is not None:
+            config.temperature = temperature
+        if stop:
+            config.stop_sequences = stop
 
         # Add cached content if available
         if self._cached_content_name:
@@ -430,13 +528,15 @@ class GeminiGateway(ProviderGateway):
             stream = None
 
         content = ""
+        reasoning = ""
+        first_sig: Optional[bytes] = None
         tool_calls = []
         fc_index = {}
         last_usage_metadata = None
         finish_reason = None
 
         async def _process_chunk(chunk):
-            nonlocal content, tool_calls, fc_index, last_usage_metadata, finish_reason
+            nonlocal content, reasoning, first_sig, tool_calls, fc_index, last_usage_metadata, finish_reason
 
             # Track usage from the last chunk (Gemini puts it on the final chunk)
             if hasattr(chunk, "usage_metadata") and chunk.usage_metadata:
@@ -444,42 +544,55 @@ class GeminiGateway(ProviderGateway):
             if chunk.candidates and getattr(chunk.candidates[0], "finish_reason", None):
                 finish_reason = str(chunk.candidates[0].finish_reason)
             
-            # Process text content
-            if chunk.text:
-                content += chunk.text
-                await _dispatch_stream_text(on_token, chunk.text)
-                await _dispatch_event(on_event, "token", {"delta": chunk.text})
-
-            # Process parts (thinking, function calls)
+            # Process parts (thinking, text, function calls)
             chunk_parts = (
                 chunk.candidates[0].content.parts
                 if (chunk.candidates and chunk.candidates[0].content and chunk.candidates[0].content.parts)
                 else []
             )
+            saw_part_text = False
             for part in chunk_parts:
                 # Extended thinking / reasoning blocks (Gemini).
                 if getattr(part, "thought", False) and getattr(part, "text", None):
+                    reasoning += part.text
                     await _dispatch_stream_reasoning(on_token, on_event, part.text)
                     continue
+                if getattr(part, "text", None):
+                    saw_part_text = True
+                    content += part.text
+                    await _dispatch_stream_text(on_token, part.text)
+                    await _dispatch_event(on_event, "token", {"delta": part.text})
                 if part.function_call:
                     fc = part.function_call
-                    cid = fc.id or f"call_{fc.name}"
+                    cid = fc.id or f"call_{fc.name}_{len(tool_calls)}"
+                    sig = getattr(part, "thought_signature", None)
+                    sig_b64 = None
+                    if sig is not None:
+                        sig_bytes = sig if isinstance(sig, bytes) else bytes(sig)
+                        if first_sig is None:
+                            first_sig = sig_bytes
+                        sig_b64 = _b64.b64encode(sig_bytes).decode("ascii")
                     if cid not in fc_index:
                         fc_index[cid] = len(tool_calls)
-                        tool_calls.append({
+                        tc_entry = {
                             "id": cid,
                             "type": "function",
                             "function": {
                                 "name": fc.name,
                                 "arguments": json.dumps(fc.args) if fc.args else "{}",
                             },
-                        })
+                        }
+                        if sig_b64:
+                            tc_entry["thought_signature"] = sig_b64
+                        tool_calls.append(tc_entry)
                         await _dispatch_event(
                             on_event, "tool_call_chunk",
                             {"call_id": cid, "name": fc.name, "args_delta": json.dumps(fc.args) if fc.args else "{}"},
                         )
                     else:
                         idx = fc_index[cid]
+                        if sig_b64 and "thought_signature" not in tool_calls[idx]:
+                            tool_calls[idx]["thought_signature"] = sig_b64
                         try:
                             existing = json.loads(tool_calls[idx]["function"]["arguments"] or "{}")
                         except Exception:
@@ -487,6 +600,10 @@ class GeminiGateway(ProviderGateway):
                         if fc.args:
                             existing.update(fc.args)
                         tool_calls[idx]["function"]["arguments"] = json.dumps(existing)
+            if not saw_part_text and getattr(chunk, "text", None):
+                content += chunk.text
+                await _dispatch_stream_text(on_token, chunk.text)
+                await _dispatch_event(on_event, "token", {"delta": chunk.text})
 
         if stream is not None:
             # Async streaming path (heartbeat + idle timeout via shared helper;
@@ -528,4 +645,6 @@ class GeminiGateway(ProviderGateway):
         return NormalizedMessage(
             role="assistant", content=content, tool_calls=tool_calls, usage=usage,
             finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"),
+            reasoning=reasoning or None,
+            thought_signature=first_sig,
         )

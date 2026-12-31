@@ -16,16 +16,13 @@ Usage:
 
     # Custom paths
     config = StorageConfig(
-        db_url="~/.logicore/database/logicore.db",
-        snapshot_root="~/.logicore/snapshots",
-        assets_root="~/.logicore/assets",
+        database=DatabaseConfig(url="sqlite:///~/.logicore/database/logicore.db"),
+        snapshot=SnapshotConfig(root="~/.logicore/snapshots"),
+        media=MediaConfig(root="~/.logicore/assets"),
     )
 
-    # Cloud database
-    config = StorageConfig(
-        db_url="postgresql://user:pass@host/logicore",
-        db_password="secret",
-    )
+    # Custom/external databases are wired as backends, not URLs:
+    #   StorageManager.from_backends(db=MyDatabaseBackend(...))
 """
 
 import os
@@ -53,45 +50,46 @@ def _default_base_dir() -> Path:
 
 @dataclass
 class DatabaseConfig:
-    """Configuration for SQL database backend."""
+    """Configuration for the built-in SQLite database backend.
 
-    # Database URL. Supports:
-    #   sqlite:///path/to/db.sqlite  (local)
-    #   postgresql://user:pass@host/db  (cloud)
+    External/cloud databases are NOT configured here — subclass
+    ``DatabaseBackend`` and wire it via ``StorageManager.from_backends(db=...)``.
+    """
+
+    # SQLite URL: ``sqlite:///path/to/db.sqlite``. A plain filesystem path
+    # (e.g. "/tmp/test.db") is coerced to a sqlite:// URL.
     url: str = ""
-
-    # Password for database connection (optional, for cloud DBs)
-    password: str = ""
-
-    # Connection pool size (for cloud databases)
-    pool_size: int = 5
 
     def __post_init__(self):
         if not self.url:
             base = _default_base_dir()
             db_path = base / "database" / "logicore.db"
             self.url = f"sqlite:///{db_path}"
-        elif not self.url.startswith(("sqlite:///", "postgresql://", "postgres://")):
+        elif self.url.startswith("sqlite:///"):
+            pass
+        elif "://" in self.url:
+            raise ValueError(
+                f"Unsupported database URL {self.url!r}: the built-in config only "
+                "supports sqlite:/// URLs. For external/cloud databases, subclass "
+                "logicore.storage.DatabaseBackend and pass it via "
+                "StorageManager.from_backends(db=...) or create_storage(db=...)."
+            )
+        else:
             # Plain path like "/tmp/test.db" or "C:\...\test.db" → treat as SQLite
             self.url = f"sqlite:///{self.url}"
 
     @property
     def is_sqlite(self) -> bool:
-        """Check if this is a SQLite database."""
+        """Check if this is a SQLite database (always True for built-in config)."""
         return self.url.startswith("sqlite:///")
-
-    @property
-    def is_postgresql(self) -> bool:
-        """Check if this is a PostgreSQL database."""
-        return self.url.startswith(("postgresql://", "postgres://"))
 
     @property
     def sqlite_path(self) -> Optional[Path]:
         """Get the SQLite file path (only for SQLite databases)."""
         if not self.is_sqlite:
             return None
-        path_str = self.url.replace("sqlite:///", "")
-        return _expand_home(path_str)
+        from .utils import validate_sqlite_path
+        return validate_sqlite_path(self.url)
 
 
 @dataclass
@@ -119,12 +117,13 @@ class SnapshotConfig:
 
 @dataclass
 class MediaConfig:
-    """Configuration for binary media storage."""
+    """Configuration for the built-in local media backend.
 
-    # Root directory for media files.
-    #   Local:  "/abs/path" or "~/.logicore/assets"
-    #   S3:     "s3://my-bucket/prefix"
-    #   Supabase S3: "s3://my-bucket/prefix" + endpoint/key/secret below
+    External/cloud media stores are NOT configured here — subclass
+    ``MediaBackend`` and wire it via ``StorageManager.from_backends(media=...)``.
+    """
+
+    # Root directory for media files (local path, e.g. "~/.logicore/assets").
     root: str = ""
 
     # Enable local filesystem storage
@@ -133,27 +132,20 @@ class MediaConfig:
     # Max file size in bytes (default 100MB)
     max_file_size: int = 100 * 1024 * 1024
 
-    # S3 / S3-compatible endpoint config (Supabase Storage, MinIO, R2, etc.)
-    # For Supabase: endpoint = https://<project-ref>.supabase.co/storage/v1/s3
-    endpoint_url: Optional[str] = None
-    aws_access_key_id: Optional[str] = None
-    aws_secret_access_key: Optional[str] = None
-    region: Optional[str] = None
-
     def __post_init__(self):
         if not self.root:
             self.root = str(_default_base_dir() / "assets")
-
-    @property
-    def is_s3(self) -> bool:
-        """True when media root targets an S3/S3-compatible bucket."""
-        return self.root.startswith("s3://")
+        elif self.root.startswith(("s3://", "gs://")) or "://" in self.root:
+            raise ValueError(
+                f"Unsupported media root {self.root!r}: the built-in config only "
+                "supports local paths. For external/cloud media stores, subclass "
+                "logicore.storage.MediaBackend and pass it via "
+                "StorageManager.from_backends(media=...) or create_storage(media=...)."
+            )
 
     @property
     def root_path(self) -> Path:
-        """Get root as Path object (local only; raises for s3://)."""
-        if self.is_s3:
-            raise ValueError("Cannot resolve a local path for an s3:// media root")
+        """Get root as Path object."""
         return _expand_home(self.root)
 
 
@@ -163,22 +155,28 @@ class StorageConfig:
     Master configuration for the 3-tier storage system.
 
     Tiers:
-        1. SQL Database — canonical source of truth
+        1. SQLite Database (built-in) — canonical source of truth
         2. Snapshot Sync — async, stateless JSON manifests
-        3. Binary Media — file bytes (local or cloud)
+        3. Local Media (built-in) — file bytes
+
+    External/cloud tiers plug in as ``DatabaseBackend``/``MediaBackend``
+    subclasses via ``StorageManager.from_backends(...)``.
     """
 
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     snapshot: SnapshotConfig = field(default_factory=SnapshotConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
 
-    def ensure_directories(self) -> None:
-        """Create all required directories if they don't exist."""
+    def ensure_directories(self, *, include_db: bool = True, include_snapshot: bool = True, include_media: bool = True) -> None:
+        """Create required local directories only for enabled tiers."""
         dirs = []
-        if self.database.is_sqlite:
-            dirs.append(self.database.sqlite_path.parent)
-        dirs.append(self.snapshot.root_path)
-        if not self.media.is_s3:
+        if include_db and self.database.is_sqlite:
+            sq_path = self.database.sqlite_path
+            if sq_path is not None and str(sq_path) != ":memory:":
+                dirs.append(sq_path.parent)
+        if include_snapshot and self.snapshot.enabled:
+            dirs.append(self.snapshot.root_path)
+        if include_media:
             dirs.append(self.media.root_path)
         for d in dirs:
             d.mkdir(parents=True, exist_ok=True)
@@ -196,13 +194,12 @@ class StorageConfig:
         return cls(
             database=DatabaseConfig(
                 url=paths.database_url,
-                password=paths.db_password,
             ),
             snapshot=SnapshotConfig(
                 enabled=paths.snapshot_enabled,
                 root=str(paths.snapshots_dir),
             ),
             media=MediaConfig(
-                root=str(paths.assets_dir),
+                root=paths.media_root or str(paths.assets_dir),
             ),
         )

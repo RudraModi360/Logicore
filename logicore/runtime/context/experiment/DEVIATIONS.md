@@ -1,4 +1,4 @@
-# Import deviations from /Users/rudram/Desktop/Experiments/context_agent
+# Import deviations from `<local>/context_agent`
 
 Source copied 2026-12-13 into `logicore/runtime/context/experiment/`
 (subtree: `context/`, `state/`, `storage/`, `utilities/`, plus

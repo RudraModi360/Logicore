@@ -226,6 +226,17 @@ class ContextSummarizer:
             items.append(f"{fn.get('name', '?')}({clip(raw, arg_chars)})")
         return "; ".join(items)
 
+    @staticmethod
+    def _image_note(m: Dict[str, Any]) -> str:
+        meta = m.get("_meta") or {}
+        imgs = (meta.get("images") or []) + (meta.get("images_cleared") or [])
+        bits = []
+        for img in imgs:
+            if isinstance(img, dict):
+                bits.append(f"[image: {img.get('source_name') or img.get('path')} "
+                            f"{img.get('width')}x{img.get('height')} path={img.get('path')}]")
+        return ("\n" + "\n".join(bits)) if bits else ""
+
     @classmethod
     def render_old(cls, msgs: List[Dict[str, Any]], scale: float = 1.0) -> List[str]:
         s = max(1.0, min(3.0, float(scale)))
@@ -233,7 +244,7 @@ class ContextSummarizer:
         for m in msgs:
             meta = m.get("_meta") or {}
             if m["role"] == "user":
-                lines.append("USER: " + head_tail(m.get("content") or "", int(2200 * s), int(500 * s)))
+                lines.append("USER: " + head_tail(m.get("content") or "", int(2200 * s), int(500 * s)) + cls._image_note(m))
             elif m["role"] == "assistant":
                 text = (m.get("content") or "").strip()
                 calls = cls._format_calls(m, int(300 * s))
@@ -299,7 +310,7 @@ class ContextSummarizer:
             tag_str = f"[{turn_tag}]" if turn_tag else ""
             role = m.get("role")
             if role == "user":
-                body = (meta.get("full") or m.get("content") or "").strip()
+                body = (meta.get("full") or m.get("content") or "").strip() + cls._image_note(m)
                 m_date = _SESSION_DATE_RE.search(body)
                 date_hint = f"Session Date: {m_date.group(1).strip()}" if m_date else ""
                 for seg in _split_segments(f"USER{tag_str}", body, segment_chars, date_hint):
@@ -320,7 +331,7 @@ class ContextSummarizer:
                 for seg in _split_segments(f"ASSISTANT{tag_str}", body, segment_chars):
                     items.append((turn_tag, "", seg))
             elif role == "tool":
-                body = (meta.get("full") or m.get("content") or "").strip()
+                body = (meta.get("full") or m.get("content") or "").strip() + cls._image_note(m)
                 tool_name = m.get("tool_name", "?")
                 spill = f" [spill: {meta['spill']}]" if meta.get("spill") else ""
                 prefix = f"RESULT[{tool_name}{'|' + turn_tag if turn_tag else ''}]{spill}"
@@ -355,6 +366,18 @@ class ContextSummarizer:
                 self.emit("compression", "summarizer_failed", error=str(exc)[:200])
                 return None
         except LLMError as exc:
+            err_l = str(exc).lower()
+            if any(tok in err_l for tok in ("reasoning", "unsupported", "unknown", "invalid", "400")):
+                try:
+                    return self.llm.chat(
+                        [{"role": "system", "content": SUMMARIZER_SYSTEM}, {"role": "user", "content": prompt}],
+                        None,
+                        temperature=0.0,
+                        num_predict=budget,
+                    )
+                except LLMError as exc2:
+                    self.emit("compression", "summarizer_failed", error=str(exc2)[:200])
+                    return None
             self.emit("compression", "summarizer_failed", error=str(exc)[:200])
             return None
 
@@ -371,6 +394,7 @@ class ContextSummarizer:
             "emit separate bullets per turn/topic so side discussions are never omitted.\n"
             "- Include: session/event dates, user intents & preferences, assistant answers/recommendations, "
             "exact names, numbers, quantities, IDs, file paths, URLs, edits made, verification results, and spill paths.\n"
+            "- Preserve facts, numbers and text read from attached/viewed images, noting the image filename.\n"
             "- For updates/changes, keep BOTH old and new values with their dates (e.g. 'old -> new').\n\n"
             "## Active working memory\n"
             f"- Merge PREVIOUS MEMORY with NEW EVENTS (STRICT limit: <= {word_target} words and <= {max_sum} chars).\n"
@@ -443,6 +467,9 @@ class ContextSummarizer:
         pred = int(self.cfg.summary_tokens or 1500)
         avail_tok = max(1500, int((self.cfg.num_ctx - pred) * self.cfg.safety_margin))
         max_sum = int(self.cfg.max_summary_chars or 4000)
+        from .token_counter import TokenCounter
+        _tc = TokenCounter()
+        chunk_tok_budget = max(800, int(avail_tok * 0.6) - _tc.text("x" * max_sum) - 600)
         chunk_chars = max(3000, min(24_000, int(avail_tok * 2.2) - max_sum - 3000))
         segment_chars = max(2500, min(7000, chunk_chars // 2))
 
@@ -453,18 +480,21 @@ class ContextSummarizer:
         cur_tags: List[str] = []
         cur_dates: List[str] = []
         size = 0
+        tok_size = 0
         for tag, date_hint, text in items:
             if tag and date_hint:
                 turn_dates[tag] = date_hint.replace("Session Date:", "").strip()
-            if cur_lines and size + len(text) > chunk_chars:
+            item_tok = _tc.text(text)
+            if cur_lines and (size + len(text) > chunk_chars or tok_size + item_tok > chunk_tok_budget):
                 chunks.append((self._turns_range(cur_tags), cur_dates[-1] if cur_dates else "", "\n".join(cur_lines)))
-                cur_lines, cur_tags, cur_dates, size = [], [], [], 0
+                cur_lines, cur_tags, cur_dates, size, tok_size = [], [], [], 0, 0
             cur_lines.append(text)
             if tag:
                 cur_tags.append(tag)
             if date_hint:
                 cur_dates.append(date_hint.replace("Session Date:", "").strip())
             size += len(text) + 1
+            tok_size += item_tok + 1
         if cur_lines:
             chunks.append((self._turns_range(cur_tags), cur_dates[-1] if cur_dates else "", "\n".join(cur_lines)))
 
@@ -476,8 +506,16 @@ class ContextSummarizer:
                 digest = self.extract_salience(chunk, char_budget=min(1400, max(500, max_sum // 2)))
                 if not digest:
                     digest = "\n".join(clip(ln.replace("\n", " "), 140) for ln in chunk.split("\n") if ln.strip())
-                base_prev = re.sub(r"\n## Auto-digest.*", "", state, flags=re.S).strip()
-                auto_sec = "## Auto-digest (summarizer unavailable)\n" + digest
+                prev_auto_m = re.search(r"## Auto-digest[^\n]*\n(.*)", state, flags=re.S)
+                base_prev = re.sub(r"\n*## Auto-digest.*", "", state, flags=re.S).strip()
+                merged_digest = digest
+                if prev_auto_m and prev_auto_m.group(1).strip():
+                    existing_lines = [ln.strip() for ln in prev_auto_m.group(1).splitlines() if ln.strip()]
+                    new_lines = [ln.strip() for ln in digest.splitlines() if ln.strip()]
+                    seen = set(existing_lines)
+                    merged_lines = existing_lines + [ln for ln in new_lines if ln not in seen]
+                    merged_digest = "\n".join(merged_lines)
+                auto_sec = "## Auto-digest (summarizer unavailable)\n" + merged_digest
                 combined = (base_prev + "\n\n" + auto_sec).strip() if base_prev else auto_sec
                 state = _trim_summary_sections(combined, max_sum)
                 if digest:

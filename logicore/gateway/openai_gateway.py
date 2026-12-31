@@ -20,6 +20,7 @@ from .base import (
     _accumulate_openai_stream_tool_calls,
     _strip_provider_specific_fields,
     _serialize_tool_call_arguments,
+    _flush_deferred_tool_images,
     _queue_stream,
     _normalize_usage_obj,
     ProviderEndpointError,
@@ -27,6 +28,7 @@ from .base import (
     _create_with_param_retry,
     _to_endpoint_error,
 )
+from .errors import is_image_capability_error, is_safety_error
 
 
 def _use_responses_api(provider) -> bool:
@@ -42,24 +44,158 @@ def _use_responses_api(provider) -> bool:
 def _convert_messages_to_responses_input(messages: list) -> list:
     """Convert Chat Completions messages to Responses API input format."""
     input_items = []
+    deferred_images = []
+
+    def _flush_images():
+        if not deferred_images:
+            return
+        total = len(deferred_images)
+        content_items = [{
+            "type": "input_text",
+            "text": "[Image(s) returned by the tool call(s) above, in call order]",
+        }]
+        for idx, (cid, img_name, img_item) in enumerate(deferred_images, 1):
+            label = f"[Image {idx}/{total}"
+            if cid:
+                label += f" — call_id={cid}"
+            if img_name:
+                label += f" — {img_name}"
+            label += "]"
+            content_items.append({"type": "input_text", "text": label})
+            content_items.append(img_item)
+        input_items.append({"role": "user", "content": content_items})
+        deferred_images.clear()
+
+    def _to_responses_content(content_val, text_type: str):
+        """Return plain string for text-only messages; part list only when images exist."""
+        if isinstance(content_val, str):
+            return content_val
+        if isinstance(content_val, list):
+            parts = []
+            has_image = False
+            for part in content_val:
+                if not isinstance(part, dict):
+                    if isinstance(part, str):
+                        parts.append({"type": text_type, "text": part})
+                    continue
+                if isinstance(part.get("text"), str):
+                    parts.append({"type": text_type, "text": part["text"]})
+                elif part.get("type") == "image_url" or "image_url" in part:
+                    img_obj = part.get("image_url")
+                    url = img_obj.get("url") if isinstance(img_obj, dict) else img_obj
+                    if url:
+                        has_image = True
+                        img_item = {"type": "input_image", "image_url": url}
+                        detail = str(
+                            part.get("_image_detail")
+                            or (img_obj.get("detail") if isinstance(img_obj, dict) else "")
+                            or ""
+                        ).strip().lower()
+                        if detail in ("low", "high", "auto"):
+                            img_item["detail"] = detail
+                        parts.append(img_item)
+            if not has_image:
+                return "\n".join(p["text"] for p in parts if p.get("text"))
+            return parts
+        return str(content_val) if content_val else ""
+
     for msg in messages:
         role = msg.get("role", "user")
         content = msg.get("content", "")
+        if role != "tool":
+            _flush_images()
 
         if role == "system":
-            # Responses API uses "developer" role for system instructions
-            input_items.append({"role": "developer", "content": content})
-        elif role in ("user", "assistant"):
-            if isinstance(content, str):
-                input_items.append({"role": role, "content": content})
-            elif isinstance(content, list):
-                # Multi-part content (images, etc.)
-                input_items.append({"role": role, "content": content})
+            input_items.append({"role": "developer", "content": content if isinstance(content, str) else str(content)})
+        elif role == "user":
+            input_items.append({"role": "user", "content": _to_responses_content(content, "input_text")})
+        elif role == "assistant":
+            converted = _to_responses_content(content, "output_text")
+            if converted:
+                input_items.append({"role": "assistant", "content": converted})
+            for tc in (msg.get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                args = fn.get("arguments", "{}")
+                if not isinstance(args, str):
+                    try:
+                        args = json.dumps(args)
+                    except (TypeError, ValueError):
+                        args = str(args)
+                input_items.append({
+                    "type": "function_call",
+                    "call_id": tc.get("id") or f"call_{fn.get('name', 'tool')}",
+                    "name": fn.get("name", ""),
+                    "arguments": args,
+                })
+        elif role == "tool":
+            call_id = msg.get("tool_call_id") or f"call_{msg.get('name', 'tool')}"
+            if isinstance(content, list):
+                text_chunks = []
+                for part in content:
+                    if isinstance(part, dict) and (part.get("type") == "image_url" or "image_url" in part):
+                        img_obj = part.get("image_url")
+                        url = img_obj.get("url") if isinstance(img_obj, dict) else img_obj
+                        if url:
+                            img_item = {"type": "input_image", "image_url": url}
+                            detail = str(
+                                part.get("_image_detail")
+                                or (img_obj.get("detail") if isinstance(img_obj, dict) else "")
+                                or ""
+                            ).strip().lower()
+                            if detail in ("low", "high", "auto"):
+                                img_item["detail"] = detail
+                            deferred_images.append((call_id, str(part.get("_image_name") or "").strip(), img_item))
+                    elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                        text_chunks.append(part["text"])
+                    elif isinstance(part, str):
+                        text_chunks.append(part)
+                output_text = "\n".join(text_chunks).strip() or "(image attached below)"
             else:
-                input_items.append({"role": role, "content": str(content)})
-        # Skip tool messages and tool_call_id messages - they're handled differently in Responses API
+                output_text = str(content or "")
+            input_items.append({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output_text,
+            })
 
+    _flush_images()
     return input_items
+
+
+def _extract_responses_instructions_and_input(messages: list) -> tuple[Optional[str], list]:
+    """Split ``role='system'`` into top-level ``instructions`` and typed ``input`` items.
+
+    Azure AI Foundry Responses API (e.g. DeepSeek) rejects ``role='developer'``/``'system'``
+    items inside ``input`` with HTTP 400 (``Invalid value: ''``), and Groq's Qwen chat
+    templates reject ``role='developer'`` with ``Unexpected message role``. Passing system
+    prompts via top-level ``instructions`` and explicit ``type='message'`` items is
+    accepted cleanly by OpenAI, Azure, and Groq Responses APIs alike.
+    """
+    system_parts: List[str] = []
+    conv_messages: List[Dict[str, Any]] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "system":
+            c = msg.get("content", "")
+            text = c if isinstance(c, str) else "\n".join(
+                p.get("text", "") for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)
+            ) if isinstance(c, list) else str(c)
+            if text.strip():
+                system_parts.append(text.strip())
+        else:
+            conv_messages.append(msg)
+
+    raw_items = _convert_messages_to_responses_input(conv_messages)
+    typed_items: List[Dict[str, Any]] = []
+    for item in raw_items:
+        if isinstance(item, dict) and "type" not in item and item.get("role") in ("user", "assistant"):
+            typed_items.append({"type": "message", **item})
+        else:
+            typed_items.append(item)
+
+    instructions = "\n\n".join(system_parts) if system_parts else None
+    return instructions, typed_items
 
 
 def _convert_tools_to_responses_format(tools: list) -> list:
@@ -180,17 +316,35 @@ def _extract_responses_usage(response) -> dict:
 class OpenAIGateway(ProviderGateway):
     """Gateway for OpenAI-compatible APIs (OpenAI, Groq)."""
 
-    async def chat(self, messages, tools=None, max_tokens=None) -> NormalizedMessage:
+    async def chat(
+        self,
+        messages,
+        tools=None,
+        max_tokens=None,
+        temperature=None,
+        reasoning_effort=None,
+        stop=None,
+    ) -> NormalizedMessage:
         messages = _convert_local_images_to_base64(messages)
         messages = _strip_provider_specific_fields(messages)
         messages = _serialize_tool_call_arguments(messages)
 
         if _use_responses_api(self.provider):
-            return await self._chat_responses(messages, tools, max_tokens)
+            return await self._chat_responses(
+                messages, tools, max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+            )
 
-        return await self._chat_completions(messages, tools, max_tokens)
+        messages = _flush_deferred_tool_images(messages)
+        return await self._chat_completions(
+            messages, tools, max_tokens,
+            temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+        )
 
-    async def _chat_completions(self, messages, tools, max_tokens) -> NormalizedMessage:
+    async def _chat_completions(
+        self, messages, tools, max_tokens,
+        *, temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         caps = _openai_compat_capabilities(self.provider)
         kwargs = {"model": self.model_name, "messages": messages}
         if tools:
@@ -199,46 +353,29 @@ class OpenAIGateway(ProviderGateway):
                 kwargs["tool_choice"] = "auto"
         if max_tokens:
             kwargs[caps["max_tokens_param"]] = max_tokens
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if reasoning_effort is not None and str(reasoning_effort).lower() not in ("", "default"):
+            kwargs["reasoning_effort"] = reasoning_effort
+        if stop:
+            kwargs["stop"] = stop
 
         _gateway_debug(self, f"chat request: messages={len(messages)}, tools={len(tools) if tools else 0}")
 
         try:
-            response = _create_with_param_retry(
+            response = await asyncio.to_thread(
+                _create_with_param_retry,
                 self.provider.client.chat.completions.create, kwargs,
                 provider=self.provider, model=self.model_name, label="openai-compat chat",
             )
             msg = response.choices[0].message
             normalized_tool_calls = _normalize_openai_tool_calls(getattr(msg, "tool_calls", None))
             content = getattr(msg, "content", "") or ""
-            if not content and not normalized_tool_calls:
+            reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None) or None
+            if not content and not normalized_tool_calls and not reasoning:
                 raise ValueError("OpenAI-compatible model returned empty response with no content or tool calls")
 
-            usage = None
-            if hasattr(response, "usage") and response.usage:
-                usage = {}
-                for attr in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    val = getattr(response.usage, attr, None)
-                    if val is not None:
-                        usage[attr] = val
-                details = getattr(response.usage, "prompt_tokens_details", None)
-                if details:
-                    pd = {}
-                    for dattr in ("cached_tokens", "cache_write_tokens", "reasoning_tokens"):
-                        dval = getattr(details, dattr, None)
-                        if dval is not None:
-                            pd[dattr] = dval
-                    if pd:
-                        usage["prompt_tokens_details"] = pd
-                out_details = getattr(response.usage, "output_tokens_details", None)
-                if not out_details:
-                    out_details = getattr(response.usage, "completion_tokens_details", None)
-                if out_details:
-                    od = {}
-                    odr = getattr(out_details, "reasoning_tokens", None)
-                    if odr is not None:
-                        od["reasoning_tokens"] = odr
-                    if od:
-                        usage["output_tokens_details"] = od
+            usage = _normalize_usage_obj(getattr(response, "usage", None))
 
             _gateway_debug(self, f"chat response: content_len={len(content)}, tool_calls={len(normalized_tool_calls)}")
             if usage:
@@ -250,6 +387,7 @@ class OpenAIGateway(ProviderGateway):
                 usage=usage,
                 finish_reason=getattr(response.choices[0], "finish_reason", None)
                 or ("tool_calls" if normalized_tool_calls else "stop"),
+                reasoning=reasoning,
             )
         except ProviderEndpointError:
             raise
@@ -258,35 +396,49 @@ class OpenAIGateway(ProviderGateway):
 
             if "output text or tool calls" in error_msg:
                 raise ValueError(f"Model returned empty response. Original: {e}")
-            if "validation" in error_msg and "image" in error_msg:
-                raise ValueError("Model does not support the given data type") from e
-            if "must be a string" in error_msg and "content" in error_msg:
+            if not is_safety_error(e) and is_image_capability_error(e):
                 raise ValueError("Model does not support image/media input. Please remove media from your request.") from e
             # Honest endpoint errors: status + server body snippet, endpoint, model.
             raise _to_endpoint_error(e, self.provider, self.model_name) from e
 
-    async def _chat_responses(self, messages, tools, max_tokens) -> NormalizedMessage:
-        """Non-streaming call via Groq Responses API (returns cache info)."""
-        input_items = _convert_messages_to_responses_input(messages)
+    async def _chat_responses(
+        self, messages, tools, max_tokens,
+        *, temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
+        """Non-streaming call via Responses API (OpenAI / Groq / Azure AI Foundry)."""
+        instructions, input_items = _extract_responses_instructions_and_input(messages)
         kwargs = {"model": self.model_name, "input": input_items}
+        if instructions:
+            kwargs["instructions"] = instructions
         if tools:
             kwargs["tools"] = _convert_tools_to_responses_format(tools)
         if max_tokens:
             kwargs["max_output_tokens"] = max_tokens
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if reasoning_effort is not None and str(reasoning_effort).lower() not in ("", "default"):
+            kwargs["reasoning"] = {"effort": reasoning_effort}
 
         _gateway_debug(self, f"responses request: input={len(input_items)}, tools={len(tools) if tools else 0}")
 
+        _resp_client = getattr(self.provider, "_responses_client", None) or self.provider.client
         try:
-            response = _create_with_param_retry(
-                self.provider._responses_client.responses.create, kwargs,
+            response = await asyncio.to_thread(
+                _create_with_param_retry,
+                _resp_client.responses.create, kwargs,
                 provider=self.provider, model=self.model_name, label="responses chat",
             )
             output = getattr(response, "output", []) or []
             content, tool_calls, reasoning_text = _parse_responses_output(output)
+            incomplete = getattr(response, "incomplete_details", None)
+            inc_reason = (
+                incomplete.get("reason") if isinstance(incomplete, dict)
+                else getattr(incomplete, "reason", None)
+            ) if incomplete else None
 
             _gateway_debug(self, f"responses raw: output_items={len(output)}, content='{content[:50]}', tool_calls={len(tool_calls)}, reasoning={len(reasoning_text)}")
 
-            if not content and not tool_calls:
+            if not content and not tool_calls and not reasoning_text:
                 raise ValueError("Groq Responses API returned empty response with no content or tool calls")
 
             usage = _extract_responses_usage(response)
@@ -299,6 +451,8 @@ class OpenAIGateway(ProviderGateway):
                 content=content,
                 tool_calls=tool_calls,
                 usage=usage,
+                finish_reason=inc_reason or ("tool_calls" if tool_calls else "stop"),
+                reasoning=reasoning_text or None,
             )
         except ProviderEndpointError:
             raise
@@ -308,20 +462,37 @@ class OpenAIGateway(ProviderGateway):
                 raise ValueError(f"Model returned empty response. Original: {e}")
             raise _to_endpoint_error(e, self.provider, self.model_name) from e
 
-    async def chat_stream(self, messages, tools=None, on_token=None, on_event=None, max_tokens=None) -> NormalizedMessage:
+    async def chat_stream(
+        self,
+        messages,
+        tools=None,
+        on_token=None,
+        on_event=None,
+        max_tokens=None,
+        temperature=None,
+        reasoning_effort=None,
+        stop=None,
+    ) -> NormalizedMessage:
         messages = _convert_local_images_to_base64(messages)
         messages = _strip_provider_specific_fields(messages)
         messages = _serialize_tool_call_arguments(messages)
 
         if _use_responses_api(self.provider):
-            return await self._chat_stream_responses(messages, tools, on_token, on_event, max_tokens)
+            return await self._chat_stream_responses(
+                messages, tools, on_token, on_event, max_tokens,
+                temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+            )
 
-        return await self._chat_stream_completions(messages, tools, on_token, on_event, max_tokens)
+        messages = _flush_deferred_tool_images(messages)
+        return await self._chat_stream_completions(
+            messages, tools, on_token, on_event, max_tokens,
+            temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+        )
 
-    async def _chat_stream_completions(self, messages, tools, on_token, on_event, max_tokens) -> NormalizedMessage:
-        # Only send fields the endpoint declared support for. Generic
-        # OpenAI-compatible servers reject `stream_options`/`tool_choice`
-        # with a 400; the worker retries once without the rejected field.
+    async def _chat_stream_completions(
+        self, messages, tools, on_token, on_event, max_tokens,
+        *, temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         caps = _openai_compat_capabilities(self.provider)
         kwargs = {"model": self.model_name, "messages": messages, "stream": True}
         if caps["stream_options"]:
@@ -332,6 +503,12 @@ class OpenAIGateway(ProviderGateway):
                 kwargs["tool_choice"] = "auto"
         if max_tokens:
             kwargs[caps["max_tokens_param"]] = max_tokens
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if reasoning_effort is not None and str(reasoning_effort).lower() not in ("", "default"):
+            kwargs["reasoning_effort"] = reasoning_effort
+        if stop:
+            kwargs["stop"] = stop
 
         _gateway_debug(self, f"chat_stream request: messages={len(messages)}, tools={len(tools) if tools else 0}")
 
@@ -359,6 +536,7 @@ class OpenAIGateway(ProviderGateway):
         threading.Thread(target=worker, daemon=True).start()
 
         accumulated_content = ""
+        accumulated_reasoning = ""
         tool_call_chunks = {}
         finish_reason = None
         final_usage = None
@@ -376,6 +554,7 @@ class OpenAIGateway(ProviderGateway):
                 delta = chunk.choices[0].delta
 
                 if hasattr(delta, "reasoning_content") and delta.reasoning_content:
+                    accumulated_reasoning += delta.reasoning_content
                     await _dispatch_stream_reasoning(on_token, on_event, delta.reasoning_content)
 
                 if hasattr(delta, "content") and delta.content:
@@ -406,7 +585,7 @@ class OpenAIGateway(ProviderGateway):
                                 )
 
         tool_calls = _accumulate_openai_stream_tool_calls(tool_call_chunks)
-        if not accumulated_content and not tool_calls:
+        if not accumulated_content and not tool_calls and not accumulated_reasoning:
             raise ValueError("OpenAI-compatible model stream ended with no content or tool calls")
 
         usage = _normalize_usage_obj(final_usage)
@@ -420,28 +599,40 @@ class OpenAIGateway(ProviderGateway):
             tool_calls=tool_calls,
             usage=usage,
             finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"),
+            reasoning=accumulated_reasoning or None,
         )
 
-    async def _chat_stream_responses(self, messages, tools, on_token, on_event, max_tokens) -> NormalizedMessage:
+    async def _chat_stream_responses(
+        self, messages, tools, on_token, on_event, max_tokens,
+        *, temperature=None, reasoning_effort=None, stop=None,
+    ) -> NormalizedMessage:
         """Streaming call via Groq Responses API (returns cache info in response.completed event)."""
         import queue
         import threading
 
-        input_items = _convert_messages_to_responses_input(messages)
+        instructions, input_items = _extract_responses_instructions_and_input(messages)
         kwargs = {"model": self.model_name, "input": input_items, "stream": True}
+        if instructions:
+            kwargs["instructions"] = instructions
         if tools:
             kwargs["tools"] = _convert_tools_to_responses_format(tools)
         if max_tokens:
             kwargs["max_output_tokens"] = max_tokens
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if reasoning_effort is not None and str(reasoning_effort).lower() not in ("", "default"):
+            kwargs["reasoning"] = {"effort": reasoning_effort}
 
         _gateway_debug(self, f"responses_stream request: input={len(input_items)}, tools={len(tools) if tools else 0}")
 
         q = queue.Queue()
 
+        _resp_client = getattr(self.provider, "_responses_client", None) or self.provider.client
+
         def worker():
             try:
                 stream = _create_with_param_retry(
-                    self.provider._responses_client.responses.create, kwargs,
+                    _resp_client.responses.create, kwargs,
                     provider=self.provider, model=self.model_name, label="responses stream",
                 )
                 for event in stream:
@@ -493,12 +684,19 @@ class OpenAIGateway(ProviderGateway):
                     item = ev.get("item", {})
                     if item.get("type") == "function_call":
                         item_id = item.get("id", "")
+                        call_id = item.get("call_id") or item_id
                         name = item.get("name", "")
                         if item_id:
-                            tool_call_items[item_id] = {"id": item_id, "name": name, "args": ""}
+                            existing = tool_call_items.get(item_id)
+                            if existing is not None:
+                                existing["id"] = call_id or existing["id"]
+                                if name:
+                                    existing["name"] = name
+                            else:
+                                tool_call_items[item_id] = {"id": call_id, "name": name, "args": ""}
                             await _dispatch_event(
                                 on_event, "tool_call_chunk",
-                                {"call_id": item_id, "name": name, "args_delta": ""},
+                                {"call_id": call_id, "name": name, "args_delta": ""},
                             )
 
                 elif event_type == "response.completed":
@@ -520,7 +718,7 @@ class OpenAIGateway(ProviderGateway):
                     },
                 })
 
-        if not accumulated_content and not tool_calls:
+        if not accumulated_content and not tool_calls and not accumulated_reasoning:
             raise ValueError("Groq Responses API stream ended with no content or tool calls")
 
         usage = None
@@ -563,4 +761,5 @@ class OpenAIGateway(ProviderGateway):
             tool_calls=tool_calls,
             usage=usage,
             finish_reason=finish_reason or ("tool_calls" if tool_calls else "stop"),
+            reasoning=accumulated_reasoning or None,
         )

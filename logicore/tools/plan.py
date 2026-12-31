@@ -214,7 +214,13 @@ class ExitPlanModeTool(BaseTool):
                 )
             
             if plan.status == PlanStatus.PENDING:
-                planner.approve_plan(plan_id)
+                return ToolResult(
+                    success=False,
+                    error=(
+                        "Plan is still PENDING user approval and cannot be self-approved by the agent. "
+                        "Wait for explicit user approval before calling exit_plan_mode."
+                    ),
+                )
             
             message = planner.exit_plan_mode(plan_id)
             

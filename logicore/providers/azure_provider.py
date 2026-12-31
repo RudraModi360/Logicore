@@ -1,6 +1,6 @@
 import logging
 from typing import Optional, Dict, Any
-from .base import LLMProvider
+from .base import LLMProvider, ProviderCapability
 from logicore.config.settings import get_api_key
 from logicore.config.env import _raw
 from logicore.providers.utils import extract_openai_capabilities
@@ -20,10 +20,18 @@ class AzureProvider(LLMProvider):
     All chat/streaming logic handled by AzureGateway in gateway.py.
     """
     provider_name = "azure"
+    _capabilities = {
+        ProviderCapability.CHAT,
+        ProviderCapability.STREAMING,
+        ProviderCapability.TOOLS,
+        ProviderCapability.VISION,
+        ProviderCapability.JSON_MODE,
+    }
 
     MODEL_TYPE_OPENAI = "openai"
     MODEL_TYPE_ANTHROPIC = "anthropic"
     MODEL_TYPE_INFERENCE = "inference"
+    MODEL_TYPE_RESPONSES = "responses"
 
     def __init__(
         self,
@@ -50,6 +58,9 @@ class AzureProvider(LLMProvider):
         # None means "derive from api_version" (>= 2023-09-01-preview) there.
         self.supports_stream_options = caps.get("supports_stream_options", None)
         self.supports_tool_choice = caps.get("supports_tool_choice", True)
+        self.supports_responses_api = caps.get("supports_responses_api", False)
+        if isinstance(caps.get("supports_vision"), bool):
+            self.supports_vision = caps["supports_vision"]
         self.max_tokens_param = caps.get("max_tokens_param", "max_tokens")
 
         if not self.api_key:
@@ -74,8 +85,10 @@ class AzureProvider(LLMProvider):
         endpoint_lower = endpoint.lower()
         model_name_lower = model_name.lower()
 
-        if "/v1" in endpoint_lower and "openai.azure.com" not in endpoint_lower:
-            return self.MODEL_TYPE_INFERENCE
+        if "/openai/v1/responses" in endpoint_lower or endpoint_lower.endswith("/responses"):
+            return self.MODEL_TYPE_RESPONSES
+        if "/openai/v1" in endpoint_lower and "openai.azure.com" not in endpoint_lower:
+            return self.MODEL_TYPE_RESPONSES
         if "anthropic" in endpoint_lower or "claude" in model_name_lower:
             return self.MODEL_TYPE_ANTHROPIC
         elif "openai.azure.com" in endpoint_lower or "gpt" in model_name_lower:
@@ -119,6 +132,22 @@ class AzureProvider(LLMProvider):
                 )
             except ImportError:
                 logger.warning("OpenAI SDK not installed. OpenAI deployments may fail.")
+
+        elif self.model_type == self.MODEL_TYPE_RESPONSES:
+            try:
+                from openai import OpenAI
+                from logicore.providers.utils import normalize_openai_base_url
+                base_v1 = normalize_openai_base_url(self.endpoint)
+                self.supports_responses_api = True
+                self.client = OpenAI(
+                    api_key=self.api_key,
+                    base_url=base_v1,
+                    default_headers={"api-key": self.api_key},
+                    timeout=120.0,
+                )
+                self._responses_client = self.client
+            except ImportError:
+                logger.warning("OpenAI SDK not installed. Azure Responses deployments may fail.")
 
         elif self.model_type == self.MODEL_TYPE_INFERENCE:
             try:

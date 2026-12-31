@@ -1,27 +1,28 @@
 """
-AgentRunResult: the rich return value of ``Agent.stream_run``.
+AgentRunResult: the unified async streaming return object.
 
-Mirrors OpenAI Agents SDK ``RunResultStreaming`` / LangGraph run object: a single
-object that is **both** an async iterable of :class:`StreamEvent` (via
-``stream_events()``) **and** awaitable for the final result.
+Returned by ``agent.stream_run(...)`` and ``agent.astream(...)``:
 
-The agent loop runs as a background task (the *producer*). Consumers drain
-events via ``stream_events()``. Because the producer and consumer are decoupled
-through the emitter queue, a UI that raises or stops early only affects its own
-drain loop — the agent run can be cleanly cancelled via ``cancel()``.
+* Direct async iteration: ``async for event in run:``
+* Token-only stream:      ``async for tok in run.tokens():``
+* Reasoning-only stream:  ``async for r in run.reasoning():``
+* SSE frames:             ``StreamingResponse(run.to_sse(), media_type="text/event-stream")``
+* Final result awaitable: ``final = await run``
+* Properties:             ``run.text``, ``run.usage``, ``run.session_id``, ``run.run_id``
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any, AsyncIterable, Optional
+from typing import Any, AsyncIterable, Dict, Optional
 
 from .emitter import StreamEmitter
-from .events import StreamEvent
+from .events import StreamEvent, StreamEventType
+from .sse import as_sse
 
 
 class AgentRunResult:
-    """Result of an async streaming agent run."""
+    """Unified async streaming + awaitable result for an agent run."""
 
     def __init__(self, emitter: StreamEmitter, task: "asyncio.Task", agent: Any = None):
         self._emitter = emitter
@@ -37,7 +38,21 @@ class AgentRunResult:
     def run_id(self) -> Optional[str]:
         return self._emitter.run_id
 
+    @property
+    def text(self) -> str:
+        """Final response text when complete, or streamed tokens so far."""
+        return self._emitter.text
+
+    @property
+    def usage(self) -> Optional[Dict[str, Any]]:
+        """Most recent canonical usage/cost payload emitted during the run."""
+        return self._emitter.usage
+
     # --- Iterate events ---------------------------------------------------
+
+    def __aiter__(self) -> AsyncIterable[StreamEvent]:
+        """Iterate :class:`StreamEvent` objects directly (``async for ev in run:``)."""
+        return self.stream_events()
 
     async def stream_events(self) -> AsyncIterable[StreamEvent]:
         """Drain streamed events until the run completes or is cancelled."""
@@ -46,12 +61,31 @@ class AgentRunResult:
             async for ev in self._emitter:
                 yield ev
         except (GeneratorExit, asyncio.CancelledError):
-            # Consumer stopped early — stop the producer.
             self.cancel()
             raise
-        # Make sure the producer has fully settled (e.g. exceptions surface).
         if not self._task.done():
             await self._task
+
+    async def tokens(self) -> AsyncIterable[str]:
+        """Yield assistant text delta tokens only (LangChain-style)."""
+        async for ev in self.stream_events():
+            if ev.type == StreamEventType.TOKEN:
+                delta = ev.data.get("delta", "") if isinstance(ev.data, dict) else ""
+                if delta:
+                    yield delta
+
+    async def reasoning(self) -> AsyncIterable[str]:
+        """Yield reasoning / thinking delta chunks only."""
+        async for ev in self.stream_events():
+            if ev.type == StreamEventType.REASONING:
+                delta = ev.data.get("delta", "") if isinstance(ev.data, dict) else ""
+                if delta:
+                    yield delta
+
+    async def to_sse(self, *, with_done: bool = True) -> AsyncIterable[str]:
+        """Yield Server-Sent Events (SSE) frames directly."""
+        async for frame in as_sse(self.stream_events(), with_done=with_done):
+            yield frame
 
     # --- Await final result ----------------------------------------------
 

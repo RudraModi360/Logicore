@@ -6,8 +6,11 @@ from .base import BaseTool, ToolResult
 
 logger = logging.getLogger(__name__)
 from .filesystem import (
-    ReadFileTool, CreateFileTool, EditFileTool, DeleteFileTool, 
-    ListFilesTool, SearchFilesTool, FastGrepTool
+    ReadFileTool, WriteFileTool, WriteFileChunkedTool, EditFileTool, DeleteFileTool,
+    ListFilesTool, SearchFilesTool, SearchTextTool
+)
+from .memory import (
+    UpdatePlanTool, MarkMilestoneTool, SaveNoteTool, SearchHistoryTool, ReadHistoryTool
 )
 from .execution import (
     ListProcessesTool, KillProcessTool, GetProcessInfoTool,
@@ -20,7 +23,7 @@ from .convert import ConvertDocumentTool
 from .notes import NotesTool
 from .datetime import DateTimeTool
 from .think import ThinkTool
-from .bash import SmartBashTool
+from .bash import BashTool
 from .media import MediaSearchTool
 from .cron import AddCronJobTool, ListCronJobsTool, RemoveCronJobTool, GetCronsTool
 from .plan import (
@@ -28,12 +31,13 @@ from .plan import (
     UpdatePlanProgressTool, ViewPlanTool
 )
 from .skill_loader import LoadSkillTool
+from .vision import ViewImageTool
 
 # Tool presets for different use cases
 TOOL_PRESETS = {
     "lightweight": [
-        "read_file", "create_file", "edit_file", "list_files",
-        "search_files", "fast_grep", "bash",
+        "read_file", "write_file", "write_file_chunked", "edit_file", "list_files",
+        "search_files", "search_text", "view_image", "bash",
         "list_processes", "kill_process", "get_process_info",
         "get_process_output", "tail_process_output", "watch_process",
         "web_search", "git_command"
@@ -41,9 +45,9 @@ TOOL_PRESETS = {
     "smart": [
         # SmartAgent core tools - essential agentic toolkit
         "bash", "datetime", "notes", "think",
-        # Filesystem
-        "read_file", "create_file", "edit_file", "delete_file",
-        "list_files", "search_files", "fast_grep",
+        # Filesystem & Vision
+        "read_file", "write_file", "write_file_chunked", "edit_file", "delete_file",
+        "list_files", "search_files", "search_text", "view_image",
         # Execution (bash is in the core list above; Python code is
         # auto-detected by bash — there is no separate python-execution tool)
         # Process management
@@ -60,21 +64,25 @@ TOOL_PRESETS = {
         "media_search",
         # V2 Task Management
         "task_create", "task_get", "task_update", "task_list", "task_next",
+        # Compaction-proof Working Memory
+        "update_plan", "mark_milestone", "save_note", "search_history", "read_history",
         # Plan
         "enter_plan_mode", "submit_plan", "view_plan",
         # Skill Management
         "load_skill",
     ],
     "copilot": [
-        # Copilot - coding focused with filesystem and execution
-        "read_file", "create_file", "edit_file", "delete_file",
-        "list_files", "search_files", "fast_grep",
+        # Copilot - coding focused with filesystem, vision and execution
+        "read_file", "write_file", "write_file_chunked", "edit_file", "delete_file",
+        "list_files", "search_files", "search_text", "view_image",
         "bash",
         "list_processes", "kill_process", "get_process_output",
         "git_command",
         "web_search", "url_fetch",
         # V2 Task Management
         "task_create", "task_get", "task_update", "task_list", "task_next",
+        # Compaction-proof Working Memory
+        "update_plan", "mark_milestone", "save_note", "search_history", "read_history",
         # Plan
         "enter_plan_mode", "submit_plan", "view_plan",
         # Skill Management
@@ -92,12 +100,12 @@ TOOL_PRESETS = {
     ],
     "full": "__all__",  # Load all tools
     "minimal": [
-        "read_file", "create_file", "edit_file", "list_files",
+        "read_file", "write_file", "edit_file", "list_files",
         "bash"
     ],
     "webdev": [
-        "read_file", "create_file", "edit_file", "list_files",
-        "search_files", "fast_grep", "bash",
+        "read_file", "write_file", "edit_file", "list_files",
+        "search_files", "search_text", "bash",
         "list_processes", "kill_process", "get_process_output",
         "web_search", "url_fetch"
     ],
@@ -108,8 +116,11 @@ TOOL_PRESETS = {
 # to load all filesystem tools at once.
 TOOL_CATEGORIES = {
     "filesystem": [
-        "read_file", "create_file", "edit_file", "delete_file",
-        "list_files", "search_files", "fast_grep",
+        "read_file", "write_file", "write_file_chunked", "edit_file", "delete_file",
+        "list_files", "search_files", "search_text",
+    ],
+    "memory": [
+        "update_plan", "mark_milestone", "save_note", "search_history", "read_history",
     ],
     "execution": ["bash"],
     "process": [
@@ -119,6 +130,7 @@ TOOL_CATEGORIES = {
     "web": ["web_search", "image_search", "url_fetch"],
     "git": ["git_command"],
     "document": ["read_document", "convert_document"],
+    "vision": ["view_image"],
     "media": ["media_search"],
     "cron": ["add_cron_job", "list_cron_jobs", "remove_cron_job", "get_crons"],
     "smart": ["bash", "datetime", "notes", "think"],
@@ -155,13 +167,20 @@ class ToolRegistry:
             "task_next": TaskNextTool,
             # Filesystem
             "read_file": ReadFileTool,
-            "create_file": CreateFileTool,
+            "write_file": WriteFileTool,
+            "write_file_chunked": WriteFileChunkedTool,
             "edit_file": EditFileTool,
             "delete_file": DeleteFileTool,
             "list_files": ListFilesTool,
             "search_files": SearchFilesTool,
-            "fast_grep": FastGrepTool,
-            # Execution: only `bash` (SmartBashTool) is registered.
+            "search_text": SearchTextTool,
+            # Compaction-proof Working Memory
+            "update_plan": UpdatePlanTool,
+            "mark_milestone": MarkMilestoneTool,
+            "save_note": SaveNoteTool,
+            "search_history": SearchHistoryTool,
+            "read_history": ReadHistoryTool,
+            # Execution: only `bash` (BashTool) is registered.
             # execution.py's _BashEngine is its internal engine,
             # not a separately exposed tool.
             # Process management
@@ -177,9 +196,10 @@ class ToolRegistry:
             "url_fetch": UrlFetchTool,
             # Git
             "git_command": GitCommandTool,
-            # Document
+            # Document & Vision
             "read_document": ReadDocumentTool,
             "convert_document": ConvertDocumentTool,
+            "view_image": ViewImageTool,
             # Media
             "media_search": MediaSearchTool,
             # Cron
@@ -188,7 +208,7 @@ class ToolRegistry:
             "remove_cron_job": RemoveCronJobTool,
             "get_crons": GetCronsTool,
             # SmartAgent specific tools
-            "bash": SmartBashTool,
+            "bash": BashTool,
             "datetime": DateTimeTool,
             "notes": NotesTool,
             "think": ThinkTool,
@@ -332,15 +352,17 @@ def execute_tool_smart(tool_name: str, tool_args: Dict[str, Any]) -> ToolResult:
 
 # Tool categories
 SAFE_TOOLS = [
-    'read_file', 'list_files', 'search_files', 'fast_grep', 
+    'read_file', 'list_files', 'search_files', 'search_text', 'view_image', 
     'read_document', 'media_search', 'list_cron_jobs', 'get_crons',
     # Task management tools (safe, internal bookkeeping - no approval needed)
     'task_create', 'task_get', 'task_update', 'task_list', 'task_next',
+    # Compaction-proof working memory (safe, session-internal)
+    'update_plan', 'mark_milestone', 'save_note', 'search_history', 'read_history',
     # Skill management (read-only, loads instructions into context)
     'load_skill',
 ]
 APPROVAL_REQUIRED_TOOLS = [
-    'create_file', 'edit_file', 'web_search', 'image_search', 'url_fetch', 'convert_document',
+    'write_file', 'write_file_chunked', 'edit_file', 'web_search', 'image_search', 'url_fetch', 'convert_document',
     'add_cron_job', 'remove_cron_job'
 ]
 DANGEROUS_TOOLS = ['delete_file', 'bash', 'git_command']

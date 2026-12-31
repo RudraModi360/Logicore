@@ -38,6 +38,16 @@ class SmartAgent(Agent):
         tool_preset: str = "smart",
         storage=None,
         model_config: Optional[Dict[str, Any]] = None,
+        context_policy: Optional[Dict[str, Any]] = None,
+        context_profile: Optional[str] = None,
+        context_services: Optional[Dict[str, Any]] = None,
+        context_mode: Optional[str] = None,
+        vision: str = "auto",
+        vision_model: Optional[Union[LLMProvider, str]] = None,
+        reasoning_level: str = "medium",
+        save_transcripts: bool = False,
+        custom_instructions: str = "",
+        skill_roots: Optional[List[str]] = None,
     ):
         super().__init__(
             provider=provider,
@@ -55,6 +65,16 @@ class SmartAgent(Agent):
             tool_preset=tool_preset,
             storage=storage,
             model_config=model_config,
+            context_policy=context_policy,
+            context_profile=context_profile,
+            context_services=context_services,
+            context_mode=context_mode,
+            vision=vision,
+            vision_model=vision_model,
+            reasoning_level=reasoning_level,
+            save_transcripts=save_transcripts,
+            custom_instructions=custom_instructions,
+            skill_roots=skill_roots,
         )
 
         if not system_prompt:
@@ -67,7 +87,9 @@ class SmartAgent(Agent):
 
         base_prompt = get_smart_agent_solo_prompt(
             model_name=model_name,
-            tools=tools_for_prompt
+            tools=tools_for_prompt,
+            workspace_root=self.workspace_root,
+            custom_instructions=getattr(self, "_custom_instructions", ""),
         )
 
         self._custom_system_message = base_prompt

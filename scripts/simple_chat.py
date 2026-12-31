@@ -1,73 +1,25 @@
 """Simple interactive chatbot — using SmartAgent with live streaming."""
 
 import asyncio
-import json
 import os
 
 
-from logicore import SmartAgent,MCPAgent , BasicAgent , Agent
-from logicore.stream.events import StreamEventType
-from logicore.utils.colors import (
-    colored,
-    error,
-    tool_call,
-    tool_result,
-    DIM,
-    RESET,
-    GRAY,
-    BLUE,
-)
-
-
-def make_stream_handler():
-    in_thinking = [False]
-
-    def on_event(ev):
-        if ev.type == StreamEventType.TOKEN:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.REASONING:
-            if not in_thinking[0]:
-                print(GRAY, end="", flush=True)
-                in_thinking[0] = True
-            print(ev.data.get("delta", ""), end="", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_START:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            name = ev.data.get("name", "?")
-            args = ev.data.get("args", {})
-            print(f"\n{tool_call(name)}({json.dumps(args)[:100]})", flush=True)
-        elif ev.type == StreamEventType.TOOL_CALL_END:
-            preview = str(ev.data.get("preview", ""))[:120]
-            print(f" {tool_result(ev.data.get('success'), preview)}", flush=True)
-        elif ev.type == StreamEventType.TOOL_OUTPUT:
-            stream = ev.data.get("stream", "stdout")
-            line = ev.data.get("line", "")
-            if stream == "stderr":
-                print(f"{DIM}[stderr]{RESET} {line}", flush=True)
-            else:
-                print(line, flush=True)
-        elif ev.type == StreamEventType.ERROR:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-            print(f"\n{error('[error]')} {ev.data.get('message')}", flush=True)
-        elif ev.type == StreamEventType.DONE:
-            if in_thinking[0]:
-                print(RESET, end="", flush=True)
-                in_thinking[0] = False
-
-    return on_event
+from logicore import SmartAgent, MCPAgent, BasicAgent, Agent
+from logicore.stream import make_console_stream_handler
+from logicore.utils.colors import BLUE, RESET
 
 
 async def main():
+    import os
+
+    api_key = os.environ.get("NVIDIA_API_KEY")
+    if not api_key:
+        raise RuntimeError("Set NVIDIA_API_KEY in your environment before running simple_chat.py")
+
     agent = Agent(
         provider="custom",
         model="thinkingmachines/inkling-2-mini",
-        api_key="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",
+        api_key=api_key,
         endpoint="https://integrate.api.nvidia.com/v1/chat/completions",
         debug=False,
         telemetry=True,
@@ -80,7 +32,7 @@ async def main():
     print(f"Using model: {BLUE}{agent.model_name}{RESET}\n")
     p = agent.model_profile
 
-    on_event = make_stream_handler()
+    on_event = make_console_stream_handler()
     print("Agent ready. Type 'quit' to exit.\n")
     while (msg := input("You: ").strip()) and msg != "quit":
         run = await agent.stream_run(msg)

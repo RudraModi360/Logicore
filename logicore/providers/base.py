@@ -83,17 +83,40 @@ class LLMProvider(ABC):
     
     def supports(self, capability: ProviderCapability) -> bool:
         """Check if this provider supports a specific capability."""
+        if capability == ProviderCapability.VISION:
+            explicit = getattr(self, "supports_vision", None)
+            if isinstance(explicit, bool):
+                return explicit
+            mc = getattr(self, "model_config", None)
+            if isinstance(mc, dict) and isinstance(mc.get("supports_vision"), bool):
+                return mc["supports_vision"]
         return capability in self._capabilities
     
     def get_capabilities(self) -> set:
         """Get all capabilities supported by this provider."""
-        return self._capabilities.copy()
+        caps = self._capabilities.copy()
+        if self.supports(ProviderCapability.VISION):
+            caps.add(ProviderCapability.VISION)
+        else:
+            caps.discard(ProviderCapability.VISION)
+        return caps
 
-    async def chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> Any:
+    async def chat(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        reasoning_effort: Optional[str] = None,
+        stop: Optional[List[str]] = None,
+    ) -> Any:
         """Chat via gateway delegation. Subclasses inherit this for free."""
         from logicore.gateway.gateway import get_gateway_for_provider
         gw = get_gateway_for_provider(self)
-        return await gw.chat(messages, tools=tools)
+        return await gw.chat(
+            messages, tools=tools, max_tokens=max_tokens,
+            temperature=temperature, reasoning_effort=reasoning_effort, stop=stop,
+        )
 
     async def chat_stream(
         self,
@@ -101,11 +124,19 @@ class LLMProvider(ABC):
         tools: Optional[List[Dict[str, Any]]] = None,
         on_token: Optional[Callable[[str], None]] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        reasoning_effort: Optional[str] = None,
+        stop: Optional[List[str]] = None,
     ) -> Any:
         """Streaming chat via gateway delegation. Subclasses inherit this for free."""
         from logicore.gateway.gateway import get_gateway_for_provider
         gw = get_gateway_for_provider(self)
-        return await gw.chat_stream(messages, tools=tools, on_token=on_token, on_event=on_event)
+        return await gw.chat_stream(
+            messages, tools=tools, on_token=on_token, on_event=on_event,
+            max_tokens=max_tokens, temperature=temperature,
+            reasoning_effort=reasoning_effort, stop=stop,
+        )
     
     async def health_check(self) -> bool:
         """

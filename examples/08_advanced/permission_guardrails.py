@@ -3,7 +3,7 @@ Permission & Guardrails — tool approval and anti-repetition.
 
 Shows:
   - PermissionMode: AUTO, PLAN, BYPASS
-  - ToolCallGuardrailController config (warn/block thresholds)
+  - SemanticLoopGuard config (warn/stop thresholds)
   - Approval workflows for dangerous tools
   - Anti-repetition circuit breaker
   - auto_approve_all flag
@@ -36,12 +36,10 @@ async def run(provider: str, model: str, mode: str):
     else:
         print("[permissions] DEFAULT mode — approval required for dangerous tools")
 
-    # Configure guardrails
-    gc = agent._chat_orchestrator.tool_guardrails
-    if gc:
-        print(f"[guardrails] Exact failure warn/block: {gc.config.exact_failure_warn_after}/{gc.config.exact_failure_block_after}")
-        print(f"[guardrails] No-progress warn/block: {gc.config.no_progress_warn_after}/{gc.config.no_progress_block_after}")
-        print(f"[guardrails] Same-tool warn/halt: {gc.config.same_tool_failure_warn_after}/{gc.config.same_tool_failure_halt_after}")
+    # Inspect semantic loop guard
+    guard = agent._chat_orchestrator._semantic_guard
+    if guard:
+        print(f"[guardrails] SemanticLoopGuard warn_at={guard.warn_at} stop_at={guard.stop_at}")
 
     print(f"\nAgent: permissions demo  |  Mode: {mode}")
     print("Try asking to delete/execute files to see approval flow")

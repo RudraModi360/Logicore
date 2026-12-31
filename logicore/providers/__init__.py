@@ -1,9 +1,3 @@
-from .ollama_provider import OllamaProvider
-from .groq_provider import GroqProvider
-from .gemini_provider import GeminiProvider
-from .azure_provider import AzureProvider
-from .openai_provider import OpenAIProvider
-from .custom_provider import CustomProvider
 from .base import LLMProvider, ProviderCapability
 from .factory import create_provider, register_provider, get_provider_names
 from logicore.gateway.gateway import (
@@ -31,6 +25,26 @@ from .policies import (
     CONSERVATIVE_RETRY_POLICY,
     NO_RETRY_POLICY,
 )
+
+_LAZY_PROVIDERS = {
+    "OllamaProvider": ".ollama_provider",
+    "GroqProvider": ".groq_provider",
+    "GeminiProvider": ".gemini_provider",
+    "AzureProvider": ".azure_provider",
+    "OpenAIProvider": ".openai_provider",
+    "CustomProvider": ".custom_provider",
+}
+
+
+def __getattr__(name: str):
+    module_path = _LAZY_PROVIDERS.get(name)
+    if module_path is not None:
+        import importlib
+        mod = importlib.import_module(module_path, __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     # Providers

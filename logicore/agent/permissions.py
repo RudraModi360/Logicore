@@ -97,30 +97,32 @@ class PermissionSystem:
                 reason="Read-only operation"
             )
         
-        # Destructive tools: always ask
-        if tool.is_destructive(args):
-            return PermissionResult(
-                decision=PermissionDecision.ASK,
-                reason="Destructive operation requires confirmation"
-            )
-        
-        # Check permission mode
+        # Check PLAN mode BEFORE destructive/auto rules so writes stay blocked
         if self.mode == PermissionMode.PLAN:
-            # Plan mode: block writes (except to plan file)
+            import os as _os
             plan_file = context.get("plan_file_path")
-            target_file = args.get("path", "")
+            target_file = args.get("file_path") or args.get("path") or ""
             
-            if plan_file and target_file == plan_file:
-                # Allow writes to plan file
+            if (
+                plan_file
+                and target_file
+                and _os.path.realpath(str(target_file)) == _os.path.realpath(str(plan_file))
+            ):
                 return PermissionResult(
                     decision=PermissionDecision.ALLOW,
                     reason="Write to plan file allowed in plan mode"
                 )
             
-            # Block all other writes
             return PermissionResult(
                 decision=PermissionDecision.DENY,
                 reason="Write operations blocked in plan mode"
+            )
+        
+        # Destructive tools: always ask
+        if tool.is_destructive(args):
+            return PermissionResult(
+                decision=PermissionDecision.ASK,
+                reason="Destructive operation requires confirmation"
             )
         
         # Default mode: ask for non-read-only tools (more restrictive)
@@ -174,8 +176,8 @@ class PermissionSystem:
             self.mode = self.pre_plan_mode
             self.pre_plan_mode = None
         elif self.mode == PermissionMode.PLAN:
-            # No previous mode stored, default to AUTO
-            self.mode = PermissionMode.AUTO
+            # No previous mode stored — fail safe to DEFAULT (never AUTO)
+            self.mode = PermissionMode.DEFAULT
     
     def set_mode(self, mode: PermissionMode):
         """Set the permission mode."""
@@ -276,9 +278,12 @@ class ToolPermissionChecker:
             return executor(tool, args)
         
         elif result.decision == PermissionDecision.ASK:
-            # In a real implementation, this would ask the user
-            # For now, we'll allow it (can be extended with user interaction)
-            return executor(tool, args)
+            # Fail closed: ASK must never execute without explicit approval.
+            return {
+                "success": False,
+                "needs_approval": True,
+                "error": f"Approval required: {result.reason}",
+            }
         
         elif result.decision == PermissionDecision.DENY:
             return {

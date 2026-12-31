@@ -119,6 +119,9 @@ def resolve_billing_route(
         return BillingRoute(provider=provider_name, model=model.split("/")[-1],
                             base_url=base_url or "", billing_mode="official_docs_snapshot")
 
+    if provider_name == "gemini":
+        provider_name = "google"
+
     if provider_name in {"anthropic", "openai", "google", "deepseek"}:
         return BillingRoute(provider=provider_name, model=model.split("/")[-1],
                             base_url=base_url or "", billing_mode="official_docs_snapshot")
@@ -272,20 +275,63 @@ def _lookup_official_docs_pricing(route: BillingRoute) -> Optional[PricingEntry]
     return None
 
 
+import threading
+
+_OPENROUTER_CACHE_LOCK = threading.Lock()
 _OPENROUTER_CACHE: Dict[str, Dict[str, Any]] = {}
 _OPENROUTER_CACHE_TIME: float = 0
+_OPENROUTER_FAIL_TIME: float = 0
 _OPENROUTER_CACHE_TTL: float = 3600
+_NEGATIVE_CACHE_TTL: float = 300
+
+_ENDPOINT_CACHE_LOCK = threading.Lock()
+_ENDPOINT_CACHE: Dict[str, tuple[float, Dict[str, Dict[str, Any]]]] = {}
+
+
+_MAX_PRICING_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB hard cap (R-15)
+
+
+def _bounded_response_json(resp: Any) -> Any:
+    """Parse a streamed response body as JSON with a strict size cap.
+
+    Raises ValueError if Content-Length or the cumulative streamed bytes
+    exceed the cap, so a slow/broken/hostile endpoint cannot OOM a worker
+    thread (these fetches now run via asyncio.to_thread from async paths).
+    """
+    content_length = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except (TypeError, ValueError):
+            declared = None
+        if declared is not None and declared > _MAX_PRICING_RESPONSE_BYTES:
+            raise ValueError(f"pricing response too large: Content-Length {content_length}")
+    body = bytearray()
+    for chunk in resp.iter_content(chunk_size=16384):
+        if not chunk:
+            continue
+        body.extend(chunk)
+        if len(body) > _MAX_PRICING_RESPONSE_BYTES:
+            raise ValueError("pricing response exceeds 5 MiB cap while streaming")
+    import json as _json
+
+    return _json.loads(bytes(body))
 
 
 def _fetch_openrouter_models() -> Dict[str, Dict[str, Any]]:
-    global _OPENROUTER_CACHE, _OPENROUTER_CACHE_TIME
-    if _OPENROUTER_CACHE and (time.time() - _OPENROUTER_CACHE_TIME) < _OPENROUTER_CACHE_TTL:
-        return _OPENROUTER_CACHE
+    global _OPENROUTER_CACHE, _OPENROUTER_CACHE_TIME, _OPENROUTER_FAIL_TIME
+    now = time.time()
+    with _OPENROUTER_CACHE_LOCK:
+        if _OPENROUTER_CACHE and (now - _OPENROUTER_CACHE_TIME) < _OPENROUTER_CACHE_TTL:
+            return _OPENROUTER_CACHE
+        if _OPENROUTER_FAIL_TIME and (now - _OPENROUTER_FAIL_TIME) < _NEGATIVE_CACHE_TTL:
+            return _OPENROUTER_CACHE
+    resp = None
     try:
         import requests
-        resp = requests.get("https://openrouter.ai/api/v1/models", timeout=10)
+        resp = requests.get("https://openrouter.ai/api/v1/models", timeout=5, stream=True)
         resp.raise_for_status()
-        data = resp.json()
+        data = _bounded_response_json(resp)
         cache = {}
         for m in data.get("data", []):
             mid = m.get("id", "")
@@ -293,12 +339,21 @@ def _fetch_openrouter_models() -> Dict[str, Dict[str, Any]]:
             canonical = m.get("canonical_slug", "")
             if canonical and canonical != mid:
                 cache[canonical] = cache[mid]
-        _OPENROUTER_CACHE = cache
-        _OPENROUTER_CACHE_TIME = time.time()
+        with _OPENROUTER_CACHE_LOCK:
+            _OPENROUTER_CACHE = cache
+            _OPENROUTER_CACHE_TIME = time.time()
+            _OPENROUTER_FAIL_TIME = 0
         return cache
     except Exception as e:
         logger.debug(f"Failed to fetch OpenRouter models: {e}")
-        return _OPENROUTER_CACHE or {}
+        with _OPENROUTER_CACHE_LOCK:
+            _OPENROUTER_FAIL_TIME = time.time()
+            return _OPENROUTER_CACHE or {}
+    finally:
+        if resp is not None:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
 
 
 def _openrouter_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
@@ -326,23 +381,47 @@ def _openrouter_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
 def _fetch_endpoint_model_metadata(base_url: str, api_key: str = "") -> Dict[str, Dict[str, Any]]:
     if not base_url:
         return {}
+    # Only ever fetch http(s) model-list endpoints from custom base URLs.
+    _parsed = urlparse(str(base_url))
+    if _parsed.scheme not in ("http", "https") or not _parsed.hostname:
+        logger.debug("Refusing to fetch endpoint pricing metadata from invalid base_url %r", base_url)
+        return {}
+    key = base_url.rstrip("/")
+    now = time.time()
+    with _ENDPOINT_CACHE_LOCK:
+        cached = _ENDPOINT_CACHE.get(key)
+        if cached is not None:
+            ts, payload = cached
+            ttl = _OPENROUTER_CACHE_TTL if payload else _NEGATIVE_CACHE_TTL
+            if (now - ts) < ttl:
+                return payload
+    resp = None
     try:
         import requests
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        url = base_url.rstrip("/") + "/models"
-        resp = requests.get(url, headers=headers, timeout=10)
+        url = key + "/models"
+        resp = requests.get(url, headers=headers, timeout=5, stream=True)
         resp.raise_for_status()
-        data = resp.json()
+        data = _bounded_response_json(resp)
         cache = {}
         for m in data.get("data", []):
             mid = m.get("id", "")
             pricing = m.get("pricing", {})
             if pricing:
                 cache[mid] = {"pricing": pricing}
+        with _ENDPOINT_CACHE_LOCK:
+            _ENDPOINT_CACHE[key] = (time.time(), cache)
         return cache
     except Exception as e:
         logger.debug(f"Failed to fetch models from {base_url}: {e}")
+        with _ENDPOINT_CACHE_LOCK:
+            _ENDPOINT_CACHE[key] = (time.time(), {})
         return {}
+    finally:
+        if resp is not None:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
 
 
 def _pricing_entry_from_metadata(

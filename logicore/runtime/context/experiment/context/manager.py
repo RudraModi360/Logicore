@@ -34,7 +34,11 @@ from .strategies.repair import RepairStrategy
 
 class ContextManager:
     def __init__(self, cfg: Config, counter: TokenCounter, llm: Any, files: FileTracker,
-                 state: WorkingState, store: SessionStore, tool_schemas: List[Dict[str, Any]]):
+                 state: WorkingState, store: SessionStore, tool_schemas: List[Dict[str, Any]],
+                 on_compact: Optional[Any] = None):
+        # Optional callback fired with True after a compaction that actually
+        # changed history (e.g. PersistentMemory flushes its delta buffer).
+        self._on_compact = on_compact
         self.cfg, self.counter, self.llm = cfg, counter, llm
         self.files, self.state, self.store = files, state, store
         self.history: List[Dict[str, Any]] = []
@@ -48,6 +52,8 @@ class ContextManager:
             for s in tool_schemas
         )
         self.view = ContextView(counter, state, files, cfg=cfg, history_tools=has_history_tools)
+        self.view.vision_enabled = self._vision_enabled
+        self.view.image_loader = self._image_data_url
         self.budget = BudgetPolicy(cfg, self.tools_tokens)
         self.trace_log = ContextTrace(cfg.verbose)
         self.trace: List[ContextTraceEvent] = self.trace_log.events
@@ -56,18 +62,36 @@ class ContextManager:
         self.repair_strategy = RepairStrategy(self.note)
         self.freshness_strategy = FreshnessStrategy(self.note)
         self.dedupe_strategy = OutputDedupeStrategy()
+        resolve_att = getattr(self.store, "attachment_path", None)
         self.clear_strategy = OutputClearStrategy(
-            self.note, self._save_full, on_clear_file=self.files.note_cleared, arg_limit=cfg.clear_arg_chars
+            self.note, self._save_full, on_clear_file=self.files.note_cleared, arg_limit=cfg.clear_arg_chars,
+            resolve_attachment=resolve_att if callable(resolve_att) else None,
         )
         self.summarizer = ContextSummarizer(cfg, llm, self.emit)
         self.compact_strategy = CompactionStrategy(
             counter, state, self.view, self.summarizer, self.note,
             files=self.files, budget=self.budget, episodic_sink=self.store.append_episodic,
+            resolve_attachment=resolve_att if callable(resolve_att) else None,
         )
         self.emergency_strategy = EmergencyStrategy(
             self.clear_strategy, self.compact_strategy, self.view, self.note,
             state=state, summarizer=self.summarizer, episodic_sink=self.store.append_episodic,
         )
+
+    # ------------------------------------------------------------------ vision
+    def _vision_enabled(self) -> bool:
+        mode = str(getattr(self.cfg, "vision", "auto") or "auto").strip().lower()
+        if mode == "off":
+            return False
+        if mode == "on":
+            return True
+        # auto: attempt only when the adapter declares image support (the
+        # agent strips images and retries once if the endpoint rejects them).
+        return bool(getattr(self.llm, "supports_vision", False))
+
+    def _image_data_url(self, desc: Dict[str, Any]) -> Optional[str]:
+        loader = getattr(self.store, "attachment_data_url", None)
+        return loader(desc) if callable(loader) else None
 
     # ------------------------------------------------------------------ plumbing
     def emit(self, stage: str, action: str, **details: Any) -> None:
@@ -92,6 +116,42 @@ class ContextManager:
         self.history = []
         self.force_compact = False
         self.active_turn_start_seq = None
+
+    def reset_all(self) -> None:
+        """Atomically reset hot history plus text, visual, and file-tracker state."""
+        self.reset()
+        if hasattr(self.state, "reset"):
+            self.state.reset()
+        if hasattr(self.files, "reset"):
+            self.files.reset()
+        visual = getattr(self.state, "visual", None)
+        if visual is not None and hasattr(visual, "reset"):
+            visual.reset()
+
+    def memory_snapshot(self) -> Dict[str, Any]:
+        """Return cleanly separated diagnostics for text, visual, and temporal memory."""
+        visual = getattr(self.state, "visual", None)
+        return {
+            "text": {
+                "history_messages": len(self.history),
+                "tracked_files": len(getattr(self.files, "records", {}) or {}),
+                "clear_epochs": dict(getattr(self.files, "clear_epochs", {}) or {}),
+                "notes": len(getattr(self.state, "notes", {}) or {}),
+                "goal_status": (getattr(self.state, "goal", {}) or {}).get("status", "active"),
+            },
+            "visual": {
+                "vision_enabled": self._vision_enabled(),
+                "frames": len(getattr(visual, "frames", []) or []) if visual else 0,
+                "failed_targets": len(getattr(visual, "failed_targets", {}) or {}) if visual else 0,
+                "attachments_dir": getattr(self.store, "attachments_dir", None),
+            },
+            "temporal": {
+                "summary_chars": len(getattr(self.state, "summary", "") or ""),
+                "episodic_entries": len(getattr(self.state, "episodic", []) or []),
+                "saved_spills": len(getattr(self.state, "saved", []) or []),
+                "telemetry_passes": len(getattr(self.telemetry, "passes", []) or []),
+            },
+        }
 
     def limits(self) -> Limits:
         return self.budget.limits()
@@ -136,7 +196,11 @@ class ContextManager:
                         call_id: Optional[str] = None) -> None:
         meta: Dict[str, Any] = {"tool": name, "args": short_args(args, 120), "ok": res.ok}
         meta.update(res.meta)
-        sig = hashlib.sha1((name + json.dumps(args, sort_keys=True, default=str) + res.text)
+        tool_images = [dict(i) for i in (getattr(res, "images", None) or []) if isinstance(i, dict)]
+        if tool_images:
+            meta["images"] = tool_images
+        sig = hashlib.sha1((name + json.dumps(args, sort_keys=True, default=str) + res.text
+                            + json.dumps([i.get("sha") for i in tool_images], default=str))
                            .encode("utf-8", "replace")).hexdigest()[:12]
         meta["sig"] = sig
         if call_id:
@@ -183,6 +247,11 @@ class ContextManager:
             force_cut_active=force_cut_active,
         )
         self.history = history
+        if changed and self._on_compact is not None:
+            try:
+                self._on_compact(True)
+            except Exception:
+                pass  # compaction callbacks must never break prepare
         if report is not None and changed:
             mem_chars = len(self.state.summary) + sum(len(e.get("text") or "") for e in self.state.episodic)
             report.compressed(folded=max(0, messages_before - len(history)), kept=len(history),

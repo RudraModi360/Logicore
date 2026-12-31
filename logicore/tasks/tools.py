@@ -163,6 +163,10 @@ def set_task_manager(manager, owner_id: str = "unknown"):
 
 def get_task_manager():
     """Get the task manager instance for the current context."""
+    from logicore.tools.base import get_tool_context
+    ctx = get_tool_context()
+    if ctx is not None and "task_manager" in ctx.extras:
+        return ctx.extras["task_manager"]
     return _task_manager_var.get()
 
 
@@ -178,7 +182,19 @@ def set_agent_id(agent_id: str, owner_id: str = "unknown"):
 
 def get_agent_id() -> str:
     """Get the agent ID for the current context."""
+    from logicore.tools.base import get_tool_context
+    ctx = get_tool_context()
+    if ctx is not None and ctx.extras.get("task_tool_context") is not None:
+        return ctx.extras["task_tool_context"].get_agent_id()
     return _agent_id_var.get() or "agent"
+
+
+def _resolve_task_context(bound_context):
+    from logicore.tools.base import get_tool_context
+    ctx = get_tool_context()
+    if ctx is not None and "task_manager" in ctx.extras:
+        return ctx.extras.get("task_tool_context")
+    return bound_context
 
 
 class TaskCreateTool(BaseTool):
@@ -212,7 +228,8 @@ class TaskCreateTool(BaseTool):
     def run(self, subject: str, description: str = "", active_form: Optional[str] = None,
             blocked_by: Optional[List[str]] = None, **kwargs) -> ToolResult:
         # Get task manager from context or global state
-        task_manager = self._context.get_task_manager() if self._context else _task_manager
+        context = _resolve_task_context(self._context)
+        task_manager = context.get_task_manager() if context else get_task_manager()
         if not task_manager:
             return ToolResult(success=False, error="Task manager not initialized. Call task_create to start.")
         try:
@@ -263,8 +280,9 @@ class TaskGetTool(BaseTool):
     
     def run(self, task_id: str, claim: bool = False, **kwargs) -> ToolResult:
         # Get task manager and agent ID from context or global state
-        task_manager = self._context.get_task_manager() if self._context else _task_manager
-        agent_id = self._context.get_agent_id() if self._context else get_agent_id()
+        context = _resolve_task_context(self._context)
+        task_manager = context.get_task_manager() if context else get_task_manager()
+        agent_id = context.get_agent_id() if context else get_agent_id()
         
         if not task_manager:
             return ToolResult(success=False, error="Task manager not initialized. Call task_create first.")
@@ -316,7 +334,8 @@ class TaskUpdateTool(BaseTool):
             active_form: Optional[str] = None, subject: Optional[str] = None,
             description: Optional[str] = None, **kwargs) -> ToolResult:
         # Get task manager from context or global state
-        task_manager = self._context.get_task_manager() if self._context else _task_manager
+        context = _resolve_task_context(self._context)
+        task_manager = context.get_task_manager() if context else get_task_manager()
         if not task_manager:
             return ToolResult(success=False, error="Task manager not initialized. Call task_create first.")
         try:
@@ -369,7 +388,8 @@ class TaskListTool(BaseTool):
     
     def run(self, status: Optional[str] = None, available_only: bool = False, **kwargs) -> ToolResult:
         # Get task manager from context or global state
-        task_manager = self._context.get_task_manager() if self._context else _task_manager
+        context = _resolve_task_context(self._context)
+        task_manager = context.get_task_manager() if context else get_task_manager()
         if not task_manager:
             return ToolResult(success=False, error="Task manager not initialized. Call task_create first.")
         try:
@@ -422,8 +442,9 @@ class TaskNextTool(BaseTool):
     
     def run(self, **kwargs) -> ToolResult:
         # Get task manager and agent ID from context or global state
-        task_manager = self._context.get_task_manager() if self._context else _task_manager
-        agent_id = self._context.get_agent_id() if self._context else get_agent_id()
+        context = _resolve_task_context(self._context)
+        task_manager = context.get_task_manager() if context else get_task_manager()
+        agent_id = context.get_agent_id() if context else get_agent_id()
         if not task_manager:
             return ToolResult(success=False, error="Task manager not initialized. Call task_create first.")
         try:

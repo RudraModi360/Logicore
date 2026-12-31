@@ -6,7 +6,7 @@ from typing import List, Dict, Any, Optional, Callable, TYPE_CHECKING
 import asyncio
 import logging
 
-from .base import ProviderGateway, NormalizedMessage, _dispatch_token
+from .base import ProviderGateway, NormalizedMessage, _dispatch_token, _dispatch_event
 
 if TYPE_CHECKING:
     from .availability import ModelAvailabilityService
@@ -121,15 +121,22 @@ class ResilientGateway(ProviderGateway):
         self,
         messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        reasoning_effort: Optional[str] = None,
+        stop: Optional[List[str]] = None,
     ) -> NormalizedMessage:
         from .policies import RetryIterator
         from .availability import FailureCategory
 
+        import re as _re
         last_error = None
         providers_tried = set()
+        current_provider = self._current_provider
+        provider_id = self._current_provider_id
+        inner_gateway = self._inner_gateway
 
         while True:
-            provider_id = self._current_provider_id
             providers_tried.add(provider_id)
 
             async for attempt in RetryIterator(
@@ -138,7 +145,14 @@ class ResilientGateway(ProviderGateway):
                 provider_id,
             ):
                 try:
-                    result = await self._inner_gateway.chat(messages, tools=tools)
+                    result = await inner_gateway.chat(
+                        messages,
+                        tools=tools,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        reasoning_effort=reasoning_effort,
+                        stop=stop,
+                    )
 
                     if self.availability:
                         self.availability.report_success(provider_id)
@@ -157,10 +171,14 @@ class ResilientGateway(ProviderGateway):
                     except Exception:
                         break
 
-            if await self._try_failover():
-                if self._current_provider_id not in providers_tried:
-                    logger.info(f"Failing over from {provider_id} to {self._current_provider_id}")
-                    continue
+            next_provider = self._select_next_provider(provider_id, providers_tried)
+            if next_provider is not None:
+                next_id = self._get_provider_id(next_provider)
+                logger.info(f"Failing over from {provider_id} to {next_id}")
+                current_provider = next_provider
+                provider_id = next_id
+                inner_gateway = get_gateway_for_provider(current_provider)
+                continue
 
             break
 
@@ -175,15 +193,22 @@ class ResilientGateway(ProviderGateway):
         on_token: Optional[Callable[[str], None]] = None,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        reasoning_effort: Optional[str] = None,
+        stop: Optional[List[str]] = None,
     ) -> NormalizedMessage:
         from .policies import RetryIterator
 
+        import re as _re
         last_error = None
         providers_tried = set()
         stream_retries = 0
+        current_provider = self._current_provider
+        provider_id = self._current_provider_id
+        inner_gateway = self._inner_gateway
+        _non_transport_code_re = _re.compile(r"\b(?:400|401|403|404|413|422|429)\b")
 
         while True:
-            provider_id = self._current_provider_id
             providers_tried.add(provider_id)
 
             async for attempt in RetryIterator(
@@ -204,12 +229,15 @@ class ResilientGateway(ProviderGateway):
                         if on_event:
                             await _dispatch_event(on_event, event["type"], event.get("data", {}))
 
-                    result = await self._inner_gateway.chat_stream(
+                    result = await inner_gateway.chat_stream(
                         messages,
                         tools=tools,
                         on_token=capturing_on_token,
                         on_event=capturing_on_event,
                         max_tokens=max_tokens,
+                        temperature=temperature,
+                        reasoning_effort=reasoning_effort,
+                        stop=stop,
                     )
 
                     if self.availability:
@@ -220,9 +248,31 @@ class ResilientGateway(ProviderGateway):
                 except Exception as e:
                     last_error = e
 
-                    if self.enable_stream_retry and stream_retries < self.max_stream_retries:
+                    # Never retry or fail over after partial tokens were already
+                    # emitted to the consumer (would duplicate streamed output).
+                    if accumulated_content:
+                        if self.availability:
+                            self.availability.report_failure(provider_id, e)
+                        raise
+
+                    if (
+                        self.enable_stream_retry
+                        and stream_retries < self.max_stream_retries
+                    ):
                         error_str = str(e).lower()
-                        is_stream_error = any(x in error_str for x in [
+                        non_transport = (
+                            type(e).__name__ == "IncompleteOutput"
+                            or bool(getattr(e, "server_capped", False))
+                            or bool(_non_transport_code_re.search(error_str))
+                            or any(
+                                phrase in error_str
+                                for phrase in (
+                                    'payload too large', 'request entity too large', 'request too large',
+                                    'context length', 'context_length', 'max_output_tokens', 'output limit',
+                                )
+                            )
+                        )
+                        is_stream_error = (not non_transport) and any(x in error_str for x in [
                             'stream', 'chunk', 'incomplete', 'partial',
                             'connection reset', 'connection closed'
                         ])
@@ -245,8 +295,13 @@ class ResilientGateway(ProviderGateway):
                     except Exception:
                         break
 
-            if await self._try_failover():
-                if self._current_provider_id not in providers_tried:
+            # Only fail over if no partial tokens were emitted to the caller.
+            if not accumulated_content:
+                next_provider = self._select_next_provider(provider_id, providers_tried)
+                if next_provider is not None:
+                    current_provider = next_provider
+                    provider_id = self._get_provider_id(current_provider)
+                    inner_gateway = get_gateway_for_provider(current_provider)
                     stream_retries = 0
                     continue
 
@@ -255,6 +310,37 @@ class ResilientGateway(ProviderGateway):
         if last_error:
             raise last_error
         raise RuntimeError("Chat stream failed without capturing an error")
+
+    def _select_next_provider(self, current_id: str, tried: set):
+        if not self.availability or not self.enable_failover:
+            return None
+        chain = self.availability.get_fallback_chain()
+        current_found = False
+        for pid in chain:
+            if pid == current_id:
+                current_found = True
+                continue
+            if current_found and pid not in tried:
+                provider = self.availability.get_provider(pid)
+                if provider:
+                    return provider
+        return None
+
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "think":
+            inner = self.__dict__.get("_inner_gateway")
+            if inner is not None:
+                setattr(inner, name, value)
+                return
+        object.__setattr__(self, name, value)
+
+    def __getattr__(self, name: str):
+        # Forward dynamic gateway attributes (e.g. Ollama `think` or Gemini cache methods)
+        inner = self.__dict__.get("_inner_gateway")
+        if inner is not None:
+            return getattr(inner, name)
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
 
 def get_resilient_gateway(

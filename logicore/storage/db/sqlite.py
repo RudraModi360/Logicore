@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,36 +25,49 @@ class SqliteBackend(DatabaseBackend):
     """SQLite implementation of the database backend."""
 
     def __init__(self, db_path: str | Path):
-        self.db_path = Path(db_path)
+        raw = str(db_path)
+        self._is_memory = raw == ":memory:"
+        self.db_path = Path(raw)
         self._conn: Optional[sqlite3.Connection] = None
+        self._lock = threading.RLock()
 
     def initialize(self) -> None:
         """Create database file, directories, and tables."""
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._ensure_tables()
+        with self._lock:
+            if not self._is_memory:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            target = ":memory:" if self._is_memory else str(self.db_path)
+            self._conn = sqlite3.connect(target, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            if not self._is_memory:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._ensure_tables()
 
     def close(self) -> None:
         """Close the database connection."""
-        if self._conn:
-            self._conn.close()
-            self._conn = None
+        with self._lock:
+            if self._conn:
+                self._conn.close()
+                self._conn = None
 
     @contextmanager
     def _get_connection(self):
-        """Get a database connection (yields existing or creates temp)."""
-        if self._conn:
-            yield self._conn
-        else:
-            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            try:
-                yield conn
-            finally:
-                conn.close()
+        """Serialize access to the shared SQLite connection (thread-safe)."""
+        with self._lock:
+            if self._conn:
+                yield self._conn
+            else:
+                target = ":memory:" if self._is_memory else str(self.db_path)
+                conn = sqlite3.connect(target, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA foreign_keys=ON")
+                try:
+                    yield conn
+                finally:
+                    conn.close()
 
     def _ensure_tables(self) -> None:
         """Create tables if they don't exist."""
@@ -282,6 +296,19 @@ class SqliteBackend(DatabaseBackend):
             conn.commit()
             return row["revision"] if row else 1
 
+    def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch metadata for a single session."""
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """SELECT session_id, created_at, updated_at, description,
+                          provider, model, revision, has_attachments, snapshot_path, context
+                   FROM sessions
+                   WHERE session_id = ?""",
+                (session_id,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
         """List sessions ordered by last updated."""
         with self._get_connection() as conn:
@@ -345,6 +372,46 @@ class SqliteBackend(DatabaseBackend):
                        WHEN excluded.cost_status = 'estimated' AND cost_status != 'actual' THEN 'estimated'
                        ELSE cost_status
                      END""",
+                (
+                    session_id, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens,
+                    reasoning_tokens, tool_calls, api_calls,
+                    estimated_cost_usd, cost_status,
+                ),
+            )
+            conn.commit()
+
+    def upsert_telemetry(
+        self,
+        session_id: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        tool_calls: int = 0,
+        api_calls: int = 0,
+        estimated_cost_usd: float = 0,
+        cost_status: str = "unknown",
+    ) -> None:
+        """Replace stored telemetry counters with authoritative session totals."""
+        with self._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO session_telemetry
+                   (session_id, input_tokens, output_tokens, cache_read_tokens,
+                    cache_write_tokens, reasoning_tokens, tool_calls, api_calls,
+                    estimated_cost_usd, cost_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                     input_tokens = excluded.input_tokens,
+                     output_tokens = excluded.output_tokens,
+                     cache_read_tokens = excluded.cache_read_tokens,
+                     cache_write_tokens = excluded.cache_write_tokens,
+                     reasoning_tokens = excluded.reasoning_tokens,
+                     tool_calls = excluded.tool_calls,
+                     api_calls = excluded.api_calls,
+                     estimated_cost_usd = excluded.estimated_cost_usd,
+                     cost_status = excluded.cost_status""",
                 (
                     session_id, input_tokens, output_tokens,
                     cache_read_tokens, cache_write_tokens,

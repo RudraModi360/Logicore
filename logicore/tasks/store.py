@@ -183,8 +183,7 @@ class TaskStore:
         self.lock_file = self.tasks_dir / ".lock"
         self.highwatermark_file = self.tasks_dir / ".highwatermark"
         
-        # Create directory
-        self.tasks_dir.mkdir(parents=True, exist_ok=True)
+        # Directory is created lazily on first task write (avoids empty dirs)
         
         # Initialize locks
         if use_file_locks:
@@ -205,9 +204,10 @@ class TaskStore:
         return 0
     
     def _save_highwatermark(self, value: int) -> None:
-        """Save the high water mark to disk."""
+        """Save the high water mark from disk."""
         try:
-            self.highwatermark_file.write_text(str(value))
+            self.tasks_dir.mkdir(parents=True, exist_ok=True)
+            self.highwatermark_file.write_text(str(value), encoding="utf-8")
         except OSError:
             pass
     
@@ -221,13 +221,14 @@ class TaskStore:
         # Find max ID from existing files
         max_id = self._highwatermark
         
-        for item in self.tasks_dir.iterdir():
-            if item.suffix == ".json":
-                try:
-                    task_id = int(item.stem)
-                    max_id = max(max_id, task_id)
-                except ValueError:
-                    continue
+        if self.tasks_dir.exists():
+            for item in self.tasks_dir.iterdir():
+                if item.suffix == ".json":
+                    try:
+                        task_id = int(item.stem)
+                        max_id = max(max_id, task_id)
+                    except ValueError:
+                        continue
         
         next_id = max_id + 1
         
@@ -317,6 +318,8 @@ class TaskStore:
     
     def list_all(self) -> List[Task]:
         """List all tasks in the task list."""
+        if not self.tasks_dir.exists():
+            return []
         tasks = []
         for item in sorted(self.tasks_dir.iterdir()):
             if item.suffix == ".json":
@@ -371,6 +374,7 @@ class TaskStore:
     
     def _save_task(self, task: Task) -> None:
         """Save task to file."""
+        self.tasks_dir.mkdir(parents=True, exist_ok=True)
         task_path = self._task_path(task.id)
         data = task.to_dict()
         task_path.write_text(
@@ -385,6 +389,8 @@ class TaskStore:
         Preserves high water mark for ID monotonicity.
         """
         with self._list_lock:
+            if not self.tasks_dir.exists():
+                return
             for item in self.tasks_dir.iterdir():
                 if item.suffix == ".json":
                     item.unlink(missing_ok=True)

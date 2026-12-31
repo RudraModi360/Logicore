@@ -274,6 +274,10 @@ class HookSystem:
                     if result.modified_tool_args is not None:
                         aggregated.modified_tool_args = result.modified_tool_args
                         context.tool_args = result.modified_tool_args
+
+                    if result.tool_result is not None:
+                        aggregated.tool_result = result.tool_result
+                        context.tool_result = result.tool_result
                 
                 # Merge metadata
                 aggregated_metadata.update(result.metadata)
