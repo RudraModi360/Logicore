@@ -161,60 +161,9 @@ class TestSSRFProtection:
 
 
 # ---------------------------------------------------------------------------
-# 3. PowerShell command injection fix (notifications.py)
+# 3. PowerShell command injection (cron/notifications.py removed)
 # ---------------------------------------------------------------------------
-
-class TestPowerShellInjectionFix:
-    """
-    PowerShell scripts must use -EncodedCommand instead of -Command to
-    prevent command injection through special characters.
-    """
-
-    def test_uses_encoded_command(self):
-        """
-        Verify _run_powershell_toast_script uses -EncodedCommand.
-        """
-        source = _read_source("cron/notifications.py")
-        assert "-EncodedCommand" in source, (
-            "notifications.py must use -EncodedCommand to prevent injection"
-        )
-
-    def test_no_raw_command_flag_in_toast_function(self):
-        """
-        Verify that -Command is not used for user-supplied data in the toast function.
-        -EncodedCommand is the safe alternative.
-        """
-        source = _read_source("cron/notifications.py")
-        func_start = source.find("def _run_powershell_toast_script")
-        assert func_start != -1, "_run_powershell_toast_script must exist"
-        func_end = source.find("\ndef ", func_start + 1)
-        if func_end == -1:
-            func_end = len(source)
-        func_body = source[func_start:func_end]
-        assert "-Command" not in func_body, (
-            "_run_powershell_toast_script must not use -Command (use -EncodedCommand)"
-        )
-
-    def test_base64_encoding_before_execution(self):
-        """
-        Scripts must be base64-encoded before being passed to -EncodedCommand.
-        """
-        source = _read_source("cron/notifications.py")
-        assert "base64" in source, (
-            "notifications.py must use base64 encoding for PowerShell scripts"
-        )
-        assert "utf-16-le" in source, (
-            "PowerShell scripts must be encoded as UTF-16LE before base64"
-        )
-
-    def test_html_escape_for_xml_payload(self):
-        """
-        User-controlled strings in XML payloads must be HTML-escaped.
-        """
-        source = _read_source("cron/notifications.py")
-        assert "html.escape" in source, (
-            "notifications.py must HTML-escape user strings in XML payloads"
-        )
+# NOTE: logicore/cron/notifications.py was deleted as an orphan during Gen 1/2 cleanup.
 
 
 # ---------------------------------------------------------------------------
@@ -311,103 +260,11 @@ class TestDefaultHostBinding:
 
 
 # ---------------------------------------------------------------------------
-# 6. Model name validation (tracker.py)
+# 6–7. Removed obsolete checks
 # ---------------------------------------------------------------------------
-
-class TestModelNameValidation:
-    """
-    Model names passed to subprocess calls must be validated against a regex
-    to prevent command injection via malicious model name strings.
-    """
-
-    def test_ollama_subprocess_uses_regex_validation(self):
-        """
-        The _fetch_ollama method must validate model names with a regex
-        before passing them to subprocess.run.
-        """
-        source = _read_source("telemetry/tracker.py")
-        assert "re.match" in source or "re.compile" in source, (
-            "tracker.py must use regex for model name validation"
-        )
-        # Look for regex validation of model names before subprocess call
-        assert re.search(r"re\.match\(", source), (
-            "tracker.py must validate model names with re.match()"
-        )
-
-    def test_regex_constrains_model_name_characters(self):
-        """
-        The regex must only allow safe characters (alphanumeric, dots, hyphens,
-        colons, underscores) to prevent shell injection.
-        """
-        source = _read_source("telemetry/tracker.py")
-        # Find regex patterns that look like model name validation
-        patterns = re.findall(r"re\.match\(\s*r['\"]([^'\"]+)['\"]", source)
-        model_patterns = [p for p in patterns if "a-z" in p or "a-zA-Z" in p]
-        assert len(model_patterns) >= 1, (
-            "tracker.py must have at least one regex pattern for model name validation"
-        )
-        for pattern in model_patterns:
-            assert "^" in pattern, (
-                f"Regex pattern {pattern} should be anchored with ^"
-            )
-
-    def test_subprocess_run_with_model_name(self):
-        """
-        subprocess.run calls must use list arguments (not shell=True) and
-        model names must be validated before use.
-        """
-        source = _read_source("telemetry/tracker.py")
-        # Verify subprocess calls use list, not shell=True
-        assert "shell=True" not in source, (
-            "tracker.py must not use shell=True in subprocess calls"
-        )
-
-
-# ---------------------------------------------------------------------------
-# 7. Marker service path sanitization (marker_service.py)
-# ---------------------------------------------------------------------------
-
-class TestMarkerServicePathSanitization:
-    """
-    Filenames used in path construction must be sanitized to prevent
-    path traversal attacks via malicious filenames.
-    """
-
-    def test_stem_sanitized_for_path_construction(self):
-        """
-        The filename stem must be sanitized to only allow safe characters
-        before being used in path construction.
-        """
-        source = _read_source("services/marker_service.py")
-        assert "isalnum" in source or "alphanumeric" in source.lower(), (
-            "marker_service.py must sanitize filename stems"
-        )
-
-    def test_path_traversal_protection(self):
-        """
-        The code must prevent path traversal by sanitizing or rejecting
-        filenames containing '../' or absolute paths.
-        """
-        source = _read_source("services/marker_service.py")
-        # Check that path traversal is prevented
-        has_sanitization = (
-            "isalnum" in source
-            or "os.path.basename" in source
-            or "sanitize" in source.lower()
-        )
-        assert has_sanitization, (
-            "marker_service.py must sanitize filenames to prevent path traversal"
-        )
-
-    def test_output_dir_is_resolved(self):
-        """
-        The output directory must use os.path.abspath to prevent relative
-        path confusion.
-        """
-        source = _read_source("services/marker_service.py")
-        assert "os.path.abspath" in source, (
-            "marker_service.py must use os.path.abspath for OUTPUT_DIR"
-        )
+# NOTE:
+# - Ollama subprocess validation in telemetry/tracker.py was obsolete (no subprocess calls).
+# - logicore/services/marker_service.py was deleted as an orphan during Gen 1/2 cleanup.
 
 
 # ---------------------------------------------------------------------------

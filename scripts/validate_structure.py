@@ -55,23 +55,28 @@ for name, cls in classes.items():
 section("2. New Module Structure")
 
 module_tests = [
-    ("logicore.agent", "from logicore.agent import Agent, AgentSession"),
-    ("logicore.agent.variants", "from logicore.agent.variants import SmartAgent, BasicAgent, MCPAgent"),
-    ("logicore.storage", "from logicore.storage import StorageManager, SqliteBackend, create_storage"),
-    ("logicore.telemetry", "from logicore.telemetry import TelemetryTracker"),
-    ("logicore.mcp", "from logicore.mcp import MCPClientManager"),
-    ("logicore.gateway", "from logicore.gateway import ProviderGateway, NormalizedMessage"),
-    ("logicore.runtime.context", "from logicore.runtime.context import ContextEngineAdapter, TokenEstimator"),
-    ("logicore.document", "from logicore.document import get_handler, BaseDocumentHandler"),
+    ("logicore.agent", ("Agent", "AgentSession")),
+    ("logicore.agent.variants", ("SmartAgent", "BasicAgent", "MCPAgent")),
+    ("logicore.storage", ("StorageManager", "SqliteBackend", "create_storage")),
+    ("logicore.telemetry", ("TelemetryTracker",)),
+    ("logicore.mcp", ("MCPClientManager",)),
+    ("logicore.gateway", ("ProviderGateway", "NormalizedMessage")),
+    ("logicore.runtime.context", ("ContextEngineAdapter", "TokenEstimator")),
+    ("logicore.document", ("get_handler", "BaseDocumentHandler")),
 ]
 
-for name, import_stmt in module_tests:
+import importlib
+
+for mod_name, symbols in module_tests:
     try:
-        exec(import_stmt)
-        check(f"{name} imports OK", True)
+        mod = importlib.import_module(mod_name)
+        missing = [s for s in symbols if not hasattr(mod, s)]
+        if missing:
+            raise AttributeError(f"missing {missing}")
+        check(f"{mod_name} imports OK", True)
     except Exception as e:
-        check(f"{name} imports OK", False, str(e))
-        errors.append(f"{name} failed: {e}")
+        check(f"{mod_name} imports OK", False, str(e))
+        errors.append(f"{mod_name} failed: {e}")
 
 # -- 3. Tool System --
 section("3. Tool System")

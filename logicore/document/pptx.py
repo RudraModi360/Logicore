@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger(__name__)
 from typing import Dict, Any
 from .base import BaseDocumentHandler
 
@@ -57,7 +59,7 @@ class PPTXHandler(BaseDocumentHandler):
                             if text.strip():
                                 ocr_segments.append(text)
                         except Exception:
-                            pass
+                            logger.debug("Ignored exception in logicore/document/pptx.py:%d", 60, exc_info=True)
                     
                     if ocr_segments:
                         combined_ocr = "\n".join(ocr_segments)

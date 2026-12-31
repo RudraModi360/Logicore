@@ -1,6 +1,8 @@
 """
 Azure AI gateway supporting OpenAI, Anthropic, and Inference backends.
 """
+import logging
+logger = logging.getLogger(__name__)
 
 from typing import List, Dict, Any, Optional
 import json
@@ -328,14 +330,14 @@ class AzureGateway(ProviderGateway):
         if stop:
             kwargs["stop_sequences"] = stop
 
-        loop = asyncio.get_event_loop()
         try:
-            response = await loop.run_in_executor(
-                None,
-                lambda: _create_with_param_retry(
-                    self.provider.client.messages.create, kwargs,
-                    provider=self.provider, model=kwargs["model"], label="azure anthropic chat",
-                ),
+            response = await asyncio.to_thread(
+                _create_with_param_retry,
+                self.provider.client.messages.create,
+                kwargs,
+                provider=self.provider,
+                model=kwargs["model"],
+                label="azure anthropic chat",
             )
         except ProviderEndpointError:
             raise
@@ -466,7 +468,7 @@ class AzureGateway(ProviderGateway):
                     usage["cache_creation_input_tokens"] = cache_write
                 _gateway_debug(self, f"chat_stream usage: {usage}")
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/gateway/azure_gateway.py:%d", 469, exc_info=True)
 
         if not finish_reason:
             _fm = final_message_holder[0]

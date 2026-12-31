@@ -32,8 +32,7 @@ async def run(provider: str, model: str, deferred: bool):
         mcp_config_path=mcp_config_path if os.path.exists(mcp_config_path) else None,
         deferred_tools=deferred,
         tool_threshold=10,
-        debug=True,
-    )
+    ).configure_telemetry(debug=True)
 
     # Session lifecycle callbacks
     agent.set_session_callbacks(

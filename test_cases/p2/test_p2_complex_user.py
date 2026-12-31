@@ -69,11 +69,11 @@ class _StubGateway:
 
 
 def test_p2_complex_multimodal_temporal_frames_no_key_collision_and_timeline(tmp_path):
-    agent = Agent(
-        provider=_StubProvider("vis-main", supports_vision=True),
-        workspace_root=str(tmp_path),
-        tools=["read_file", "view_image"],
-        save_transcripts=False,
+    agent = (
+        Agent(provider=_StubProvider("vis-main", supports_vision=True))
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "view_image"])
     )
     adapter = agent.context_engine._get_experiment_adapter()
 
@@ -115,12 +115,12 @@ def test_p2_complex_multimodal_temporal_frames_no_key_collision_and_timeline(tmp
 def test_p2_complex_vision_model_routing_for_text_only_main_model(tmp_path):
     text_prov = _StubProvider("text-main", supports_vision=False)
     vis_prov = _StubProvider("vision-helper", supports_vision=True)
-    agent = Agent(
-        provider=text_prov,
-        vision_model=vis_prov,
-        workspace_root=str(tmp_path),
-        tools=["read_file", "view_image"],
-        save_transcripts=False,
+    agent = (
+        Agent(provider=text_prov)
+        .configure_vision(vision_model=vis_prov)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "view_image"])
     )
     assert agent._is_vision_enabled() is True
 
@@ -146,7 +146,12 @@ def test_p2_complex_vision_model_routing_for_text_only_main_model(tmp_path):
 
 def test_p2_complex_capability_vs_safety_fallback_and_usage_calibration(tmp_path):
     prov = _StubProvider("flaky-vis", supports_vision=True)
-    agent = Agent(provider=prov, workspace_root=str(tmp_path), tools=["view_image"], save_transcripts=False)
+    agent = (
+        Agent(provider=prov)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["view_image"])
+    )
     orch = agent._chat_orchestrator
     img_msgs = [
         {"role": "user", "content": [{"type": "text", "text": "describe"}, {"type": "image_url", "image_url": {"url": _frame_data_url((10, 10, 10))}, "_image_name": "x.png"}]}
@@ -206,7 +211,12 @@ def test_p2_complex_capability_vs_safety_fallback_and_usage_calibration(tmp_path
 
 def test_p2_complex_record_usage_calibrates_image_scale_delta_pair(tmp_path):
     prov = _StubProvider("cal-vis", supports_vision=True)
-    agent = Agent(provider=prov, workspace_root=str(tmp_path), tools=["view_image"], save_transcripts=False)
+    agent = (
+        Agent(provider=prov)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["view_image"])
+    )
     adapter = agent.context_engine._get_experiment_adapter()
     text_msgs = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}]
     _ctx, view_t = asyncio.run(adapter.prepare_messages(text_msgs, session_id="cal-1"))
@@ -229,7 +239,12 @@ def test_p2_complex_record_usage_calibrates_image_scale_delta_pair(tmp_path):
 
 def test_p2_complex_evicted_view_image_advances_epoch_and_keeps_visual_summary(tmp_path):
     prov = _StubProvider("ep-vis", supports_vision=True)
-    agent = Agent(provider=prov, workspace_root=str(tmp_path), tools=["view_image"], save_transcripts=False)
+    agent = (
+        Agent(provider=prov)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["view_image"])
+    )
     adapter = agent.context_engine._get_experiment_adapter()
     img = tmp_path / "page.png"
     Image.new("RGB", (64, 64), (10, 120, 200)).save(img, format="PNG")

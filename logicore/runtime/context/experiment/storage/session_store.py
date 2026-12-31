@@ -1,6 +1,8 @@
 """Session storage: transcript, episodic archive, snapshot, spill files and retention pruning."""
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import json
 import os
@@ -161,11 +163,19 @@ def _match_text(text: str, rx: Optional[re.Pattern[str]], terms: List[str]) -> T
 class SessionStore:
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        # No makedirs here: constructing a store must not write to disk.
+        # The root/session dirs are created lazily by the writers below
+        # (and by new_session/open_session, which are explicit lifecycle
+        # operations).
         self.root = os.path.join(cfg.home, "sessions")
-        os.makedirs(self.root, exist_ok=True)
         self.sid = ""
         self.dir = ""
         self._transcript_seq = 0
+
+    def _ensure_dir(self) -> None:
+        """Create the session dir on first write (never on construction/read)."""
+        if self.dir:
+            os.makedirs(self.dir, exist_ok=True)
 
     @property
     def spill_dir(self) -> str:
@@ -306,10 +316,11 @@ class SessionStore:
         if self.is_tombstoned(self.sid):
             return seq  # deleted session: drop transcript writes silently
         try:
+            self._ensure_dir()
             with open(self.transcript_path, "a", encoding="utf-8") as handle:
                 handle.write(_dumps_jsonl(payload) + "\n")
         except OSError:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment/storage/session_store.py:%d", 321, exc_info=True)
         return seq
 
     def transcript_count(self) -> int:
@@ -410,11 +421,12 @@ class SessionStore:
         if not entries or not self.dir:
             return
         try:
+            self._ensure_dir()
             with open(self.episodic_path, "a", encoding="utf-8") as handle:
                 for entry in entries:
                     handle.write(_dumps_jsonl(entry) + "\n")
         except OSError:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment/storage/session_store.py:%d", 427, exc_info=True)
 
     def read_episodic(self) -> List[Dict[str, Any]]:
         return _read_jsonl_records(self.episodic_path)
@@ -479,11 +491,14 @@ class SessionStore:
 
     def append_context_event(self, record: Dict[str, Any]) -> None:
         """Persist one context-maintenance pass for later analysis."""
+        if not self.dir:
+            return
         try:
+            self._ensure_dir()
             with open(os.path.join(self.dir, "context_events.jsonl"), "a", encoding="utf-8") as handle:
                 handle.write(_dumps_jsonl(record) + "\n")
         except OSError:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment/storage/session_store.py:%d", 499, exc_info=True)
 
     def read_context_events(self, limit: int = 200) -> List[Dict[str, Any]]:
         """Load the newest context-maintenance records for this session."""
@@ -513,7 +528,7 @@ class SessionStore:
             payload = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
             atomic_write_bytes(os.path.join(self.dir, "state.json"), payload)
         except OSError:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment/storage/session_store.py:%d", 529, exc_info=True)
 
     def load_snapshot(self) -> Optional[Dict[str, Any]]:
         try:
@@ -532,4 +547,4 @@ class SessionStore:
                 if path != self.dir and os.path.isdir(path) and os.path.getmtime(path) < cutoff:
                     shutil.rmtree(path, ignore_errors=True)
         except OSError:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment/storage/session_store.py:%d", 548, exc_info=True)

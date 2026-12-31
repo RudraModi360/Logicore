@@ -115,7 +115,7 @@ class SnapshotWorker:
         try:
             self._queue.put_nowait(None)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/storage/snapshot/worker.py:%d", 118, exc_info=True)
 
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
@@ -131,7 +131,7 @@ class SnapshotWorker:
         try:
             self._queue.put_nowait(None)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/storage/snapshot/worker.py:%d", 134, exc_info=True)
 
         # Best-effort drain; do not block process exit indefinitely.
         # Any unfinished syncs remain in pending_syncs and recover on restart.
@@ -154,13 +154,13 @@ class SnapshotWorker:
         try:
             self._db.add_pending_sync(session_id)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/storage/snapshot/worker.py:%d", 157, exc_info=True)
 
         try:
             self._drained.clear()
             self._queue.put_nowait(session_id)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/storage/snapshot/worker.py:%d", 163, exc_info=True)
 
     def wait_drained(self, timeout: float = 30.0) -> bool:
         """Wait until the queue is empty. Returns True if drained."""
@@ -189,7 +189,7 @@ class SnapshotWorker:
                     try:
                         self._queue.put_nowait(session_id)
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/storage/snapshot/worker.py:%d", 192, exc_info=True)
         except Exception as e:
             logger.warning("Failed to recover pending syncs: %s", e)
 
@@ -240,7 +240,7 @@ class SnapshotWorker:
                 try:
                     self._db.remove_pending_sync(session_id)
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception in logicore/storage/snapshot/worker.py:%d", 243, exc_info=True)
                 return
             except Exception as e:
                 last_error = e
@@ -265,7 +265,7 @@ class SnapshotWorker:
             try:
                 self._db.remove_pending_sync(session_id)
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/storage/snapshot/worker.py:%d", 268, exc_info=True)
             logger.debug(f"[WORKER] snapshot sync skipped | session={session_id} | not in SQL")
             return
 

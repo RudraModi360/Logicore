@@ -126,7 +126,7 @@ class TestAgentCreationAndToolLoading:
         with patch("logicore.gateway.gateway.get_gateway_for_provider") as mock_gw, \
              patch("logicore.runtime.token_estimation.get_model_context_window", return_value=128000):
             mock_gw.return_value = MagicMock(spec=ProviderGateway)
-            agent = Agent(provider=provider, tool_preset="lightweight")
+            agent = Agent(provider=provider).configure_tools(tool_preset="lightweight")
             assert agent.supports_tools is True
             tool_names = [
                 t.get("function", {}).get("name")

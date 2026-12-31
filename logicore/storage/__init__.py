@@ -27,7 +27,8 @@ helpers have safe defaults)::
         db=MyPostgresBackend(...),
         media=MyS3MediaBackend(...),
     )
-    agent = Agent(provider="ollama", model="...", storage=storage)
+    agent = Agent(provider="ollama", model="...").use(storage)
+    # or: agent.use(MyPostgresBackend(...)).use(MyS3MediaBackend(...))
     # or: agent.attach_storage(storage)  /  storage.attach_to(agent)
 
 Quickstart (built-in local backends, explicit modular classes)::
@@ -39,7 +40,7 @@ Quickstart (built-in local backends, explicit modular classes)::
         db=SqliteBackend("./sessions.db"),
         media=LocalMediaBackend("./media"),
     )
-    agent = Agent(provider="groq", model="openai/gpt-oss-20b", storage=storage)
+    agent = Agent(provider="groq", model="openai/gpt-oss-20b").use(storage)
 """
 
 from pathlib import Path

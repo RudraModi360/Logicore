@@ -1,6 +1,8 @@
 """What the agent knows about each file, and whether that knowledge is still true."""
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import os
 import threading
@@ -138,7 +140,7 @@ class FileTracker:
             if not rel.startswith("..") and not os.path.isabs(rel):
                 return rel
         except ValueError:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment/state/file_tracker.py:%d", 141, exc_info=True)
         return path
 
     def render(self, limit: int = 12) -> str:

@@ -305,9 +305,8 @@ class HookSystem:
             if inspect.iscoroutinefunction(hook.hook_fn):
                 result = await hook.hook_fn(context)
             else:
-                # Run sync hook in executor to not block
-                loop = asyncio.get_event_loop()
-                result = await loop.run_in_executor(None, hook.hook_fn, context)
+                # Run sync hook off the event loop while preserving ContextVars
+                result = await asyncio.to_thread(hook.hook_fn, context)
             
             # Ensure we have a valid result
             if result is None:

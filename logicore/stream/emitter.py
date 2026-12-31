@@ -58,7 +58,7 @@ class StreamEmitter:
             try:
                 self._loop = asyncio.get_running_loop()
             except RuntimeError:
-                pass
+                logger.debug("Ignored exception in logicore/stream/emitter.py:%d", 61, exc_info=True)
 
     # --- Publishing -------------------------------------------------------
 
@@ -116,7 +116,7 @@ class StreamEmitter:
                 try:
                     self._queue.get_nowait()
                 except asyncio.QueueEmpty:
-                    pass
+                    logger.debug("Ignored exception in logicore/stream/emitter.py:%d", 119, exc_info=True)
                 try:
                     self._queue.put_nowait(None)
                     self._sentinel_pending = True
@@ -143,7 +143,7 @@ class StreamEmitter:
             try:
                 self._loop.call_soon_threadsafe(self._enqueue_nowait_safe, ev)
             except RuntimeError:
-                pass
+                logger.debug("Ignored exception in logicore/stream/emitter.py:%d", 146, exc_info=True)
             return
         self._enqueue_nowait_safe(ev)
 
@@ -165,7 +165,7 @@ class StreamEmitter:
             try:
                 self._loop.call_soon_threadsafe(self._enqueue_nowait_safe, None)
             except RuntimeError:
-                pass
+                logger.debug("Ignored exception in logicore/stream/emitter.py:%d", 168, exc_info=True)
             return
         self._enqueue_nowait_safe(None)
 

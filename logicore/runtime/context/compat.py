@@ -1,6 +1,8 @@
 """ContextEngineAdapter facade over ExperimentContextAdapter."""
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 from typing import Any, Dict, List, Optional
 
@@ -63,7 +65,7 @@ class ContextEngineAdapter:
             try:
                 self._get_experiment_adapter().set_tool_schemas(schemas)
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/runtime/context/compat.py:%d", 66, exc_info=True)
 
     async def prepare_messages(self, messages, session_id="default"):
         if self.mode == "experiment":

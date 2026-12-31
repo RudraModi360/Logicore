@@ -146,6 +146,29 @@ class StorageManager:
     def snapshot(self) -> Optional[SnapshotBackend]:
         return self._snapshot
 
+    def set_db(self, db: Optional[DatabaseBackend]) -> None:
+        """Attach, replace, or clear the database tier (validates type & initializes)."""
+        if db is not None and not isinstance(db, DatabaseBackend):
+            raise TypeError(
+                f"db must be a DatabaseBackend subclass instance, got {type(db).__name__!r}."
+            )
+        self._db = db
+        if db is not None:
+            db.initialize()
+            db.reload_schema()
+            self._is_initialized = True
+
+    def set_media(self, media: Optional[MediaBackend]) -> None:
+        """Attach, replace, or clear the media tier (validates type & initializes)."""
+        if media is not None and not isinstance(media, MediaBackend):
+            raise TypeError(
+                f"media must be a MediaBackend subclass instance, got {type(media).__name__!r}."
+            )
+        self._media = media
+        if media is not None:
+            media.initialize()
+            self._is_initialized = True
+
     def attach_to(self, agent: Any) -> "StorageManager":
         """Attach this storage manager to an ``Agent`` (or variant)."""
         if not self._is_initialized:
@@ -154,6 +177,14 @@ class StorageManager:
             agent.attach_storage(self)
         else:
             agent._storage = self
+        return self
+
+    def detach_from(self, agent: Any) -> "StorageManager":
+        """Detach this storage manager from an ``Agent`` (or variant) without closing it."""
+        if hasattr(agent, "detach_storage") and getattr(agent, "_storage", None) is self:
+            agent.detach_storage()
+        elif getattr(agent, "_storage", None) is self:
+            agent._storage = None
         return self
 
     def __enter__(self) -> "StorageManager":
@@ -240,24 +271,24 @@ class StorageManager:
             try:
                 self._worker.wait_drained(timeout=drain_timeout)
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/storage/manager.py:%d", 274, exc_info=True)
             try:
                 self._worker.stop(timeout=3.0)
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/storage/manager.py:%d", 278, exc_info=True)
             self._worker = None
         if self._db:
             try:
                 self._db.close()
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/storage/manager.py:%d", 284, exc_info=True)
         # Media backends (incl. custom/cloud subclasses) release clients/pools
         # through the same optional close() hook. Built-in local is a no-op.
         if self._media:
             try:
                 self._media.close()
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/storage/manager.py:%d", 291, exc_info=True)
         self._is_initialized = False
 
     def shutdown(self) -> None:
@@ -275,7 +306,7 @@ class StorageManager:
                 thread = threading.Thread(target=cb, args=(session_id,), daemon=True)
                 thread.start()
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/storage/manager.py:%d", 309, exc_info=True)
 
     # ─── Session Operations ───────────────────────────────────────────
 
@@ -481,6 +512,24 @@ class StorageManager:
             return None
 
         return self._db.load_telemetry(session_id)
+
+    def save_execution_log(
+        self,
+        session_id: str,
+        entries: List[str],
+        *,
+        max_entries: int = 200,
+    ) -> None:
+        """Persist bounded execution log entries to the database tier."""
+        if not self._db:
+            return
+        self._db.save_execution_log(session_id, entries, max_entries=max_entries)
+
+    def load_execution_log(self, session_id: str) -> List[str]:
+        """Load persisted execution log entries from the database tier."""
+        if not self._db:
+            return []
+        return self._db.load_execution_log(session_id)
 
     def get_telemetry_summary(self, session_id: str) -> Dict[str, Any]:
         """Get computed telemetry summary for a session."""

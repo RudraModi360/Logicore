@@ -6,6 +6,8 @@ Existing Logicore ``plan.py``, ``notes.py``, and ``task_*`` tools remain untouch
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import hashlib
 import json
@@ -345,7 +347,7 @@ class SaveNoteTool(BaseTool):
             try:
                 store.append_episodic(archived_entries)
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/tools/memory.py:%d", 348, exc_info=True)
         if state.notes_chars() + len(clean_key) + len(clean_content) > max_notes:
             return ToolResult(success=False, error="note exceeds max_notes_chars")
         state.notes[clean_key] = clean_content

@@ -13,6 +13,8 @@ Directly adapted from ``context_agent/agent.py``'s ``_partition_call_batches`` a
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import asyncio
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -80,7 +82,7 @@ def is_parallel_safe(
                 # Honor explicit False instead of falling through to allow-list.
                 return bool(tool.is_concurrency_safe(safe_args))
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/agent/parallel_batcher.py:%d", 83, exc_info=True)
     if name in PARALLEL_SAFE_READ_ONLY_TOOLS:
         return True
     if name in BASH_TOOLS:

@@ -30,6 +30,8 @@ class CronService:
         self._poll_interval_seconds = max(0.25, float(poll_interval_seconds))
 
         self._lock = threading.RLock()
+        self._loaded = False
+        self._load_lock = threading.Lock()
         self._started = False
         self._start_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -54,13 +56,23 @@ class CronService:
         self._started = False
 
     async def start(self) -> None:
-        self._load_store()
+        self.ensure_loaded()
         await self._check_missed_jobs()
         while not self._stop_event.is_set():
             await self._tick()
             await asyncio.sleep(self._poll_interval_seconds)
 
+    def ensure_loaded(self) -> None:
+        """Load persisted jobs on first use; never writes when no store exists."""
+        if self._loaded:
+            return
+        with self._load_lock:
+            if not self._loaded:
+                self._load_store()
+                self._loaded = True
+
     def list_jobs(self, include_disabled: bool = False) -> List[CronJob]:
+        self.ensure_loaded()
         with self._lock:
             jobs = list(self._store.jobs)
         if include_disabled:
@@ -75,6 +87,7 @@ class CronService:
         to: str = "agent",
         metadata: Optional[Dict[str, Any]] = None,
     ) -> CronJob:
+        self.ensure_loaded()
         now_ms = _now_ms()
         next_run_ms = self._compute_next_run(schedule, from_ms=now_ms)
         if next_run_ms is None:
@@ -97,6 +110,7 @@ class CronService:
         return job
 
     def remove_job(self, job_id: str) -> bool:
+        self.ensure_loaded()
         with self._lock:
             initial_count = len(self._store.jobs)
             self._store.jobs = [job for job in self._store.jobs if job.id != job_id]
@@ -207,11 +221,11 @@ class CronService:
                 self._save_store_locked()
 
     def _load_store(self) -> None:
-        self.store_path.parent.mkdir(parents=True, exist_ok=True)
+        # Read-only when no store file exists yet: directories and the file
+        # are created lazily by the first mutation (_save_store_locked).
         if not self.store_path.exists():
             with self._lock:
                 self._store = CronStore()
-                self._save_store_locked()
             return
 
         try:
@@ -382,7 +396,17 @@ _global_cron_service: Optional[CronService] = None
 _global_cron_lock = threading.Lock()
 
 
-def get_global_cron_service(on_job: Optional[OnCronJobCallback] = None) -> CronService:
+def get_global_cron_service(
+    on_job: Optional[OnCronJobCallback] = None,
+    *,
+    start: bool = False,
+) -> CronService:
+    """Return the process-global cron service without side effects.
+
+    Construction alone spawns no thread and writes no files; jobs load
+    lazily on first use and the scheduler thread starts only when
+    ``start=True`` (or via an explicit ``start_background()`` call).
+    """
     global _global_cron_service
 
     with _global_cron_lock:
@@ -393,8 +417,11 @@ def get_global_cron_service(on_job: Optional[OnCronJobCallback] = None) -> CronS
         elif on_job is not None:
             _global_cron_service.set_on_job(on_job)
 
-        _global_cron_service.start_background()
-        return _global_cron_service
+        service = _global_cron_service
+
+    if start:
+        service.start_background()
+    return service
 
 
 def get_crons(include_disabled: bool = False) -> Dict[str, Any]:

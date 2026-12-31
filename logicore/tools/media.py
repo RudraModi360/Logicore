@@ -5,8 +5,11 @@ Provides inline image and video search capabilities similar to Gemini/Perplexity
 Fetches relevant images and YouTube videos to embed inline in responses.
 """
 
+import logging
 import requests
 from logicore.config.env import _raw
+
+logger = logging.getLogger(__name__)
 import re
 from typing import Literal, List, Dict, Optional
 from pydantic import BaseModel, Field
@@ -95,7 +98,7 @@ class MediaSearchTool(BaseTool):
             return results
             
         except Exception as e:
-            print(f"{error('[MediaSearch]')} Image search error: {e}")
+            logger.warning("[MediaSearch] Image search error: %s", e)
             return []
 
     def _search_youtube(self, query: str, num_results: int = 2) -> List[Dict[str, str]]:
@@ -145,7 +148,7 @@ class MediaSearchTool(BaseTool):
             return self._search_youtube_via_google(query, num_results)
             
         except Exception as e:
-            print(f"{error('[MediaSearch]')} YouTube search error: {e}")
+            logger.warning("[MediaSearch] YouTube search error: %s", e)
             return self._search_youtube_via_google(query, num_results)
 
     def _search_youtube_via_google(self, query: str, num_results: int = 2) -> List[Dict[str, str]]:
@@ -190,7 +193,7 @@ class MediaSearchTool(BaseTool):
             return results
             
         except Exception as e:
-            print(f"{error('[MediaSearch]')} Google YouTube fallback error: {e}")
+            logger.warning("[MediaSearch] Google YouTube fallback error: %s", e)
             return []
 
     def _extract_youtube_id(self, url: str) -> Optional[str]:

@@ -137,7 +137,7 @@ class ChatOrchestrator:
             if te is not None and hasattr(te, "_lookup_tool_object"):
                 return te._lookup_tool_object(name)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 140, exc_info=True)
         return None
 
     def _bind_semantic_guard_context(self, session_id: str) -> Dict[str, Any]:
@@ -341,7 +341,7 @@ class ChatOrchestrator:
             if model:
                 return get_model_context_window(model, provider)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 344, exc_info=True)
         return None
 
     def _tool_budget_config(self) -> Any:
@@ -408,7 +408,7 @@ class ChatOrchestrator:
             try:
                 self.agent.context_engine.remove_hint(session.messages, hint)
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 411, exc_info=True)
 
     def _has_open_tasks(self) -> bool:
         """Check if there are OPEN (not completed) tasks in the current task store."""
@@ -607,7 +607,7 @@ class ChatOrchestrator:
                 try:
                     _set_schemas(all_tools or [])
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 610, exc_info=True)
 
         # Reminder routing hint
         reminder_hint = self.agent._build_reminder_routing_hint(text_for_reminder, tool_names)
@@ -644,7 +644,7 @@ class ChatOrchestrator:
                 _pre_state.set_goal_for_turn(text_for_reminder)
                 _goal_bound = True
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 647, exc_info=True)
 
         try:
             while recovery.steps < recovery.max_steps:
@@ -718,7 +718,7 @@ class ChatOrchestrator:
                                 _step_state.set_goal_for_turn(text_for_reminder)
                                 _goal_bound = True
                             except Exception:
-                                pass
+                                logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 721, exc_info=True)
                         _step_state.step = recovery.steps
                         _step_state.max_steps = recovery.max_steps
                         _step_state.soft_steps = recovery.soft_steps
@@ -1602,7 +1602,7 @@ class ChatOrchestrator:
                     if reasoning_effort is not None and (has_var or "reasoning_effort" in params):
                         extra_kw["reasoning_effort"] = reasoning_effort
                 except (TypeError, ValueError):
-                    pass
+                    logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 1605, exc_info=True)
             if use_stream:
                 return await gw.chat_stream(
                     msgs, tools=all_tools, on_token=_wrap_on_token(on_token), on_event=on_event, **extra_kw
@@ -1679,7 +1679,7 @@ class ChatOrchestrator:
             try:
                 recorder(session_id, view_messages, int(prompt_tokens))
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 1682, exc_info=True)
 
     def _parse_response(self, response) -> tuple[str, list, list]:
         """Parse NormalizedMessage into content, tool_calls, and provider-specific parts."""
@@ -2203,7 +2203,7 @@ class ChatOrchestrator:
             try:
                 task_summary = self.agent._task_manager.get_task_summary()
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 2206, exc_info=True)
 
         after_turn_ctx = HookContext(
             hook_point=HookPoint.AFTER_TURN,
@@ -2237,7 +2237,7 @@ class ChatOrchestrator:
                             if self.debug:
                                 logger.debug(f"[ChatOrchestrator] Auto-completed orphaned task {tid}")
                         except Exception:
-                            pass
+                            logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 2240, exc_info=True)
                 else:
                     # Summary does NOT imply completion — auto-fail abandoned tasks
                     # so they don't stay stuck in_progress forever.
@@ -2247,7 +2247,7 @@ class ChatOrchestrator:
                             if self.debug:
                                 logger.debug(f"[ChatOrchestrator] Auto-failed abandoned task {tid}")
                         except Exception:
-                            pass
+                            logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 2250, exc_info=True)
                     logger.warning(
                         f"[ChatOrchestrator] {len(orphaned)} task(s) abandoned at finalize (auto-failed): {orphaned}"
                     )
@@ -2451,7 +2451,7 @@ class ChatOrchestrator:
                         "session_id": session_id,
                     }))
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 2454, exc_info=True)
 
         except Exception as e:
             if self.debug:

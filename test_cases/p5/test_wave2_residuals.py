@@ -132,8 +132,13 @@ def test_media_validation_rejects_mixed_dns_and_oversized_stream(monkeypatch):
 
 
 def test_session_managers_logs_and_guards_are_isolated(tmp_path, monkeypatch):
-    agent = Agent(provider=DummyProvider(), model="dummy-model", tools=[], workspace_root=str(tmp_path))
+    agent = (
+        Agent(provider=DummyProvider(), model="dummy-model")
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_tools(tools=[])
+    )
     agent._task_base_dir = str(tmp_path / "tasks")
+    agent._ensure_task_manager("default")
     arrived = 0
     both = asyncio.Event()
 
@@ -168,7 +173,11 @@ def test_session_managers_logs_and_guards_are_isolated(tmp_path, monkeypatch):
 
 
 def test_real_orchestrators_have_independent_mutable_state(tmp_path):
-    agent = Agent(provider=DummyProvider(), model="dummy-model", tools=[], workspace_root=str(tmp_path))
+    agent = (
+        Agent(provider=DummyProvider(), model="dummy-model")
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_tools(tools=[])
+    )
     a = agent._orchestrator_for_session("a")
     b = agent._orchestrator_for_session("b")
     assert a._semantic_guard is not b._semantic_guard
@@ -233,8 +242,13 @@ def test_media_async_does_not_block_loop(monkeypatch):
 def test_persistence_and_pricing_run_off_loop(tmp_path, monkeypatch):
     from logicore.gateway.base import NormalizedMessage
 
-    agent = Agent(provider=DummyProvider(), model="dummy-model", tools=[], workspace_root=str(tmp_path))
+    agent = (
+        Agent(provider=DummyProvider(), model="dummy-model")
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_tools(tools=[])
+    )
     agent._task_base_dir = str(tmp_path / "tasks")
+    agent._ensure_task_manager("default")
     agent.telemetry_enabled = True
     main_thread = threading.get_ident()
     recorded = []
@@ -318,8 +332,13 @@ def test_ollama_executor_shutdown_on_callback_error(monkeypatch):
 
 
 def test_cancelled_persistence_holds_session_lock(tmp_path):
-    agent = Agent(provider=DummyProvider(), model="dummy-model", tools=[], workspace_root=str(tmp_path))
+    agent = (
+        Agent(provider=DummyProvider(), model="dummy-model")
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_tools(tools=[])
+    )
     agent._task_base_dir = str(tmp_path / "tasks")
+    agent._ensure_task_manager("default")
     started, release = threading.Event(), threading.Event()
     agent._persist_session = lambda *args: (started.set(), release.wait(2))
     async def run():
@@ -339,7 +358,7 @@ def test_cancelled_persistence_holds_session_lock(tmp_path):
 
 
 def test_vision_and_orchestrator_state_are_isolated_per_session():
-    agent = Agent(provider=DummyProvider(), model="dummy-model", tools=[])
+    agent = Agent(provider=DummyProvider(), model="dummy-model").configure_tools(tools=[])
     agent.vision_mode = "on"
     o1 = agent._orchestrator_for_session("one")
     o2 = agent._orchestrator_for_session("two")
@@ -358,7 +377,7 @@ def test_vision_and_orchestrator_state_are_isolated_per_session():
 
 
 def test_clear_session_removes_orchestrator_and_adapter_session_without_lazy_adapter():
-    agent = Agent(provider=DummyProvider(), model="dummy-model", tools=[])
+    agent = Agent(provider=DummyProvider(), model="dummy-model").configure_tools(tools=[])
     ctx = agent.context_engine
     agent.clear_session("sid")
     assert "sid" not in getattr(agent, "_session_orchestrators", {})
@@ -374,7 +393,7 @@ def test_clear_session_removes_orchestrator_and_adapter_session_without_lazy_ada
 
 
 def test_bind_and_hint_maps_are_thread_safe():
-    agent = Agent(provider=DummyProvider(), model="dummy-model", tools=[])
+    agent = Agent(provider=DummyProvider(), model="dummy-model").configure_tools(tools=[])
     ctx = agent.context_engine
     msgs = [[{"role": "user", "content": "a"}], [{"role": "user", "content": "b"}]]
     errors = []
@@ -403,4 +422,111 @@ def test_bind_and_hint_maps_are_thread_safe():
     for idx in range(2):
         entry = exp._session_id_for_list(msgs[idx])
         assert entry == "s1"
+
+
+def test_no_deprecated_get_event_loop_in_logicore():
+    import pathlib
+
+    pkg = pathlib.Path(__file__).resolve().parents[2] / "logicore"
+    hits = []
+    for path in sorted(pkg.rglob("*.py")):
+        for lineno, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if "get_event_loop(" in line:
+                hits.append(f"{path.relative_to(pkg)}:{lineno}: {line.strip()}")
+    assert hits == [], f"Found deprecated get_event_loop() calls: {hits}"
+
+
+def test_sync_hook_and_enricher_offload_and_preserve_context(tmp_path):
+    from logicore.agent.input_enricher import InputEnricher
+    from logicore.runtime.hooks.system import HookSystem
+    from logicore.runtime.hooks.types import HookContext, HookPoint, HookResult
+
+    main_thread = threading.get_ident()
+    seen = {}
+
+    enricher = InputEnricher(workspace_root=str(tmp_path))
+    orig_enrich = enricher.enrich
+
+    def fake_enrich(text):
+        seen["enrich_thread"] = threading.get_ident()
+        return orig_enrich(text)
+
+    enricher.enrich = fake_enrich
+
+    hooks = HookSystem()
+
+    import contextvars
+    probe_var = contextvars.ContextVar("probe_var", default=None)
+
+    def sync_hook(ctx):
+        seen["hook_thread"] = threading.get_ident()
+        seen["hook_session"] = ctx.session_id
+        seen["hook_ctxvar"] = probe_var.get()
+        return HookResult()
+
+    hooks.add_hook("sync_probe", HookPoint.BEFORE_MODEL, sync_hook)
+
+    async def run():
+        out = await enricher.enrich_async("plain message")
+        assert out == "plain message"
+        tok = probe_var.set("propagated")
+        try:
+            await hooks.execute(
+                HookPoint.BEFORE_MODEL,
+                HookContext(hook_point=HookPoint.BEFORE_MODEL, session_id="s-ctx"),
+            )
+        finally:
+            probe_var.reset(tok)
+
+    asyncio.run(run())
+    assert seen["enrich_thread"] != main_thread
+    assert seen["hook_thread"] != main_thread
+    assert seen["hook_session"] == "s-ctx"
+    assert seen["hook_ctxvar"] == "propagated"
+
+
+def test_task_store_context_summary_and_cleanup_offloop(tmp_path):
+    agent = (
+        Agent(provider=DummyProvider(), model="dummy-model")
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_tools(tools=[])
+    )
+    agent._task_base_dir = str(tmp_path / "tasks")
+    agent._ensure_task_manager("default")
+    main_thread = threading.get_ident()
+    close_threads = []
+
+    class DummyStorage:
+        initialized = True
+
+        def close(self, drain_timeout=2.0):
+            close_threads.append(threading.get_ident())
+
+    agent._storage = DummyStorage()
+
+    async def run():
+        async with agent._session_scope("alpha"):
+            alpha_store = agent._task_store
+            alpha_ctx = agent._task_tool_context
+            agent.execution_log = ["Tool read_file SUCCEEDED on `a.py`"]
+            # Assigning inside session scope must not clobber _default_task_manager
+            custom_mgr = agent._task_manager
+            agent._task_manager = custom_mgr
+            assert agent._task_managers["alpha"] is custom_mgr
+        async with agent._session_scope("beta"):
+            beta_store = agent._task_store
+            beta_ctx = agent._task_tool_context
+            agent.execution_log = ["Tool write_file SUCCEEDED on `b.py`"]
+        assert alpha_store is not beta_store
+        assert alpha_ctx is not beta_ctx
+        assert "a.py" in agent.print_execution_summary("alpha")
+        assert "b.py" in agent.print_execution_summary("beta")
+        assert agent.get_execution_summary_dict("alpha") == {"log": ["Tool read_file SUCCEEDED on `a.py`"]}
+        assert "b.py" in agent.get_execution_summary_json("beta")
+        assert "a.py" in agent._generate_execution_summary("alpha")
+        await agent.cleanup()
+
+    asyncio.run(run())
+    assert close_threads and close_threads[0] != main_thread
+
 

@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger(__name__)
 from typing import Dict, Any
 from .base import BaseDocumentHandler
 
@@ -53,7 +55,7 @@ class DocxHandler(BaseDocumentHandler):
                     self._text += "\n\n[Embedded Images Text via OllamaVision]:\n" + "\n".join(image_texts)
                     self._metadata["image_ocr_engine"] = "ollama_vision"
             except ImportError:
-                pass  # OllamaVision not available
+                logger.debug("Ignored exception in logicore/document/docx.py:%d", 56, exc_info=True)  # OllamaVision not available
             
             # Extract core properties
             core_props = self._doc.core_properties

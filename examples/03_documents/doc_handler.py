@@ -106,8 +106,7 @@ def main():
         tools=[inspect_document, supported_formats],
         provider=args.provider,
         model=args.model,
-        debug=True
-    )
+    ).configure_telemetry(debug=True)
 
     print(f"Agent: {agent.name}  |  File: {args.file}")
     print("Ask about the document. Type 'quit' to exit.\n")

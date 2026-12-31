@@ -6,16 +6,13 @@ Run this script whenever skills are added, removed, or modified.
 Prevents index drift by regenerating from source of truth.
 
 Usage:
-    python logicore/skills/_build_index.py [skills_dir]
+    python -m logicore.skills._build_index [skills_dir]
 
 If no skills_dir is provided, defaults to logicore/skills/defaults/
 """
 
 import sys
 import os
-
-# Add parent directory to path for imports
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from logicore.skills.loader import SkillLoader
 

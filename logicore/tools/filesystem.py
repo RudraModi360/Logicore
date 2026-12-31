@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger(__name__)
 import ast
 import difflib
 import json
@@ -37,7 +39,7 @@ def _note_tracker_write(abs_path: str, version: str, total_lines: int, *, create
         if tracker is not None and hasattr(tracker, "note_write"):
             tracker.note_write(abs_path, version, total_lines, created=created, edit=edit, read_range=read_range)
     except Exception:
-        pass
+        logger.debug("Ignored exception in logicore/tools/filesystem.py:%d", 40, exc_info=True)
 
 
 def _note_tracker_read(abs_path: str, first: int, last: int, total: int, version: str) -> bool:
@@ -47,7 +49,7 @@ def _note_tracker_read(abs_path: str, first: int, last: int, total: int, version
         if tracker is not None and hasattr(tracker, "note_read"):
             return bool(tracker.note_read(abs_path, first, last, total, version))
     except Exception:
-        pass
+        logger.debug("Ignored exception in logicore/tools/filesystem.py:%d", 50, exc_info=True)
     return False
 
 # --- Workspace Boundary ---
@@ -97,7 +99,7 @@ def validate_path(file_path: str) -> tuple[bool, str]:
             if os.path.commonpath([abs_path, os.path.realpath(blocked)]) == os.path.realpath(blocked):
                 return False, f"Access denied: path is within system directory '{blocked}'"
         except (ValueError, OSError):
-            pass
+            logger.debug("Ignored exception in logicore/tools/filesystem.py:%d", 100, exc_info=True)
 
     # Check workspace boundary: prefer request-scoped ToolContext.workspace_root
     # over module-global _workspace_root so concurrent agents/tests stay isolated.
@@ -751,7 +753,7 @@ class WriteFileChunkedTool(BaseTool):
                     try:
                         close()
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/tools/filesystem.py:%d", 754, exc_info=True)
 
     def run(
         self,
@@ -765,7 +767,7 @@ class WriteFileChunkedTool(BaseTool):
         try:
             import json as _json  # noqa: F401
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/tools/filesystem.py:%d", 768, exc_info=True)
         if not isinstance(sections, list) or not sections:
             return ToolResult(success=False, error="sections must be a non-empty array of section objects")
         if len(sections) > _MAX_CHUNK_SECTIONS:

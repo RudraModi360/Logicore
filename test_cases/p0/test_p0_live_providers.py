@@ -30,11 +30,10 @@ def test_live_groq_agent_tool_call_and_permission_and_bash_timeout():
     from logicore import Agent
 
     model = os.environ.get("LOGICORE_GROQ_MODEL", "openai/gpt-oss-20b")
-    agent = Agent(
-        provider="groq",
-        model=model,
-        tools=[calculate_sum, "bash"],
-        save_transcripts=False,
+    agent = (
+        Agent(provider="groq", model=model)
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=[calculate_sum, "bash"])
     )
     # Unannotated read-only helper `calculate_sum` should run without prompting, while `bash` must prompt.
     assert agent.tool_executor.requires_approval("calculate_sum") is False
@@ -74,12 +73,11 @@ def test_live_ollama_agent_think_off_and_on():
         pytest.skip("No Ollama models installed")
 
     model = os.environ.get("LOGICORE_OLLAMA_MODEL") or models[0]
-    agent = Agent(
-        provider="ollama",
-        model=model,
-        tools=[calculate_sum],
-        reasoning_level="off",
-        save_transcripts=False,
+    agent = (
+        Agent(provider="ollama", model=model)
+        .configure_reasoning("off")
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=[calculate_sum])
     )
     assert getattr(agent.gateway, "think", None) is False
 

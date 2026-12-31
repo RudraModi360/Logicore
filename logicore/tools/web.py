@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger(__name__)
 import requests
 import os
 import re
@@ -84,7 +86,7 @@ def _validate_url_safety(url: str) -> tuple[bool, str]:
             return False, f"URL targets disallowed IP: {literal_ip}"
         return True, ""
     except ValueError:
-        pass
+        logger.debug("Ignored exception in logicore/tools/web.py:%d", 87, exc_info=True)
 
     # Resolve DNS and fail closed on lookup/parse failure
     try:

@@ -37,12 +37,10 @@ def print_telemetry(agent: Agent, label: str = ""):
 
 
 async def run(provider: str, model: str):
-    agent = Agent(
-        provider=provider,
-        model=model,
-        telemetry=True,
-        debug=False,
-        tools=[],  # No tools — pure LLM telemetry
+    agent = (
+        Agent(provider=provider, model=model)
+        .configure_telemetry(telemetry=True, debug=False)
+        .configure_tools(tools=[])  # No tools — pure LLM telemetry
     )
 
     print(f"Telemetry Monitor  |  Model: {model}")

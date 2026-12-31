@@ -20,6 +20,8 @@ For multi-agent mode: File-based locks via proper-lockfile equivalent
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import json
 import os
@@ -122,7 +124,7 @@ class FileLock(TaskLock):
                         os.remove(str(self._lock_path))
                         continue
                 except OSError:
-                    pass
+                    logger.debug("Ignored exception in logicore/tasks/store.py:%d", 125, exc_info=True)
                 
                 # Exponential backoff
                 import random
@@ -139,7 +141,7 @@ class FileLock(TaskLock):
             try:
                 self._lock_path.unlink(missing_ok=True)
             except OSError:
-                pass
+                logger.debug("Ignored exception in logicore/tasks/store.py:%d", 142, exc_info=True)
             self._acquired = False
 
 
@@ -200,7 +202,7 @@ class TaskStore:
             if self.highwatermark_file.exists():
                 return int(self.highwatermark_file.read_text().strip())
         except (ValueError, OSError):
-            pass
+            logger.debug("Ignored exception in logicore/tasks/store.py:%d", 203, exc_info=True)
         return 0
     
     def _save_highwatermark(self, value: int) -> None:
@@ -209,7 +211,7 @@ class TaskStore:
             self.tasks_dir.mkdir(parents=True, exist_ok=True)
             self.highwatermark_file.write_text(str(value), encoding="utf-8")
         except OSError:
-            pass
+            logger.debug("Ignored exception in logicore/tasks/store.py:%d", 212, exc_info=True)
     
     def _get_next_id(self) -> str:
         """

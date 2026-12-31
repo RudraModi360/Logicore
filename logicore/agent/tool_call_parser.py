@@ -5,6 +5,8 @@ Logicore's existing ``extract_tool_calls_from_text`` and ``invalid_json_args``.
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import json
 import re
@@ -57,7 +59,7 @@ def parse_text_tool_calls(
                     if isinstance(decoded, (int, float, bool, list, dict)):
                         value = decoded
                 except (ValueError, TypeError):
-                    pass
+                    logger.debug("Ignored exception in logicore/agent/tool_call_parser.py:%d", 60, exc_info=True)
                 args[key] = value
         else:
             json_match = re.search(r"\{.*\}", body, re.S)

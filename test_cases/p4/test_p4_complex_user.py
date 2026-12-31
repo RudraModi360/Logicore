@@ -92,7 +92,29 @@ class _ScriptedGateway:
 def _make_scripted_agent(turns, **kwargs):
     prov = _ScriptedProvider([])
     gw = _ScriptedGateway(turns)
-    agent = Agent(provider=prov, **kwargs)
+    agent = Agent(provider=prov, system_prompt=kwargs.pop("system_prompt", None))
+    role = kwargs.pop("role", None)
+    custom_instructions = kwargs.pop("custom_instructions", None)
+    if role is not None or custom_instructions is not None:
+        agent.configure_prompt(role=role, custom_instructions=custom_instructions)
+    ws = kwargs.pop("workspace_root", None)
+    allow_tools = kwargs.pop("allow_tools", None)
+    if ws is not None or allow_tools is not None:
+        agent.configure_permissions(workspace_root=ws, allow_tools=allow_tools)
+    skill_roots = kwargs.pop("skill_roots", None)
+    skills = kwargs.pop("skills", None)
+    if "save_transcripts" in kwargs:
+        agent.configure_context(save_transcripts=kwargs.pop("save_transcripts"))
+    if "tools" in kwargs or "tool_preset" in kwargs:
+        agent.configure_tools(
+            tools=kwargs.pop("tools", None),
+            tool_preset=kwargs.pop("tool_preset", None),
+            skills=skills,
+        )
+    if skills is not None or skill_roots is not None:
+        agent.configure_skills(skills=skills if isinstance(skills, list) else None, skill_roots=skill_roots)
+    if kwargs:
+        raise TypeError(f"Unexpected _make_scripted_agent kwargs: {sorted(kwargs)}")
     agent.gateway = gw
     agent.tool_executor.set_auto_approve(True)
     return agent, gw

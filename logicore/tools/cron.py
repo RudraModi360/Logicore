@@ -6,12 +6,21 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from logicore.cron.service import get_global_cron_service
+from logicore.cron.service import CronService, get_global_cron_service
 from logicore.cron.types import CronSchedule
 from .base import BaseTool, ToolResult
 
 
-_CRON_SERVICE = get_global_cron_service()
+def _get_service(*, start: bool = False) -> CronService:
+    """Resolve the global cron service lazily (no thread/disk at import).
+
+    ``start=True`` (scheduling a new job) also launches the scheduler
+    thread so the job actually fires; passive reads/removals only load
+    the persisted store.
+    """
+    service = get_global_cron_service(start=start)
+    service.ensure_loaded()
+    return service
 
 
 def _format_ms(ms: Optional[int]) -> str:
@@ -41,7 +50,7 @@ class AddCronJobTool(BaseTool):
         cron_expression: str,
     ) -> ToolResult:
         try:
-            service = _CRON_SERVICE
+            service = _get_service(start=True)
             schedule = CronSchedule(kind="cron", expr=cron_expression)
             job = service.add_job(
                 name=name,
@@ -74,7 +83,7 @@ class ListCronJobsTool(BaseTool):
 
     def run(self, include_disabled: bool = False) -> ToolResult:
         try:
-            service = _CRON_SERVICE
+            service = _get_service()
             jobs = service.list_jobs(include_disabled=include_disabled)
             if not jobs:
                 return ToolResult(success=True, content="No scheduled jobs found.")
@@ -104,7 +113,7 @@ class RemoveCronJobTool(BaseTool):
 
     def run(self, job_id: str) -> ToolResult:
         try:
-            service = _CRON_SERVICE
+            service = _get_service()
             removed = service.remove_job(job_id)
             if removed:
                 return ToolResult(success=True, content=f"Job {job_id} removed successfully.")
@@ -124,7 +133,7 @@ class GetCronsTool(BaseTool):
 
     def run(self, include_disabled: bool = False) -> ToolResult:
         try:
-            payload = _CRON_SERVICE.get_crons(include_disabled=include_disabled)
+            payload = _get_service().get_crons(include_disabled=include_disabled)
             return ToolResult(success=True, content=json.dumps(payload, indent=2))
         except Exception as exc:
             return ToolResult(success=False, error=str(exc))

@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger(__name__)
 from typing import Dict, Any, Optional
 from .base import BaseDocumentHandler
 
@@ -59,7 +61,7 @@ class PDFHandler(BaseDocumentHandler):
                         if len(page.images) > 0 and len(page_text.strip()) < 50:
                             is_scanned = True
                 except (IndexError, AttributeError):
-                    pass
+                    logger.debug("Ignored exception in logicore/document/pdf.py:%d", 62, exc_info=True)
 
                 # If scanned and OCR available, process images
                 if is_scanned and OCR_AVAILABLE and ocr_count < _MAX_OCR_PAGES:
@@ -80,7 +82,7 @@ class PDFHandler(BaseDocumentHandler):
                             except Exception:
                                 continue
                     except (IndexError, AttributeError):
-                        pass
+                        logger.debug("Ignored exception in logicore/document/pdf.py:%d", 83, exc_info=True)
 
                     if image_texts:
                         combined = "\n".join(image_texts)

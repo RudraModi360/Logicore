@@ -187,7 +187,7 @@ class InputEnricher:
                     try:
                         os.remove(temp_path)
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/agent/input_enricher.py:%d", 190, exc_info=True)
         except Exception as e:
             logger.debug(f"Could not extract text from URL: {e}")
             return None
@@ -300,5 +300,4 @@ class InputEnricher:
         """Async wrapper to prevent blocking on document parsing."""
         if not isinstance(user_input, str):
             return user_input
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self.enrich, user_input)
+        return await asyncio.to_thread(self.enrich, user_input)

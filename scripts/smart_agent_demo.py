@@ -49,15 +49,17 @@ from logicore.utils.colors import (
 async def main(provider: str, model: str, api_key: str = None, endpoint: str = None):
     # (1) Storage-backed persistence (sessions live under ~/.logicore)
     storage = create_storage()
-    agent = Agent(
-        provider=provider,
-        model=model or None,
-        api_key=api_key,
-        endpoint=endpoint,
-        storage=storage,
-        debug=True,
-        max_iterations=100,
-        telemetry=True,
+    agent = (
+        Agent(
+            provider=provider,
+            model=model or None,
+            api_key=api_key,
+            endpoint=endpoint,
+            max_iterations=100,
+        )
+        .configure_telemetry(telemetry=True, debug=True)
+        .configure_tools()
+        .use(storage)
     )
 
     # (2) Resume an existing persisted session if present

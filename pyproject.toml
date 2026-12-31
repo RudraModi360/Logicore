@@ -85,14 +85,17 @@ dev = [
     "pytest-asyncio>=0.21",
     "build>=1.0",
     "twine>=4.0",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "bandit>=1.7",
+    "pip-audit>=2.7",
 ]
 
 [project.urls]
-Homepage = "https://github.com/RudraModi360/Agentry"
-Documentation = "https://rudramodi360.github.io/Agentry/"
-Repository = "https://github.com/RudraModi360/Agentry"
-"Bug Tracker" = "https://github.com/RudraModi360/Agentry/issues"
-Changelog = "https://github.com/RudraModi360/Agentry/blob/main/deploy/CHANGELOG.md"
+Homepage = "https://github.com/RudraModi360/Logicore"
+Documentation = "https://rudramodi360.github.io/Logicore/"
+Repository = "https://github.com/RudraModi360/Logicore"
+"Bug Tracker" = "https://github.com/RudraModi360/Logicore/issues"
 
 [tool.setuptools.packages.find]
 include = ["logicore*"]
@@ -120,3 +123,17 @@ markers = [
 filterwarnings = [
     "ignore::DeprecationWarning",
 ]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "S"]
+ignore = ["E501", "S101", "S110", "S112"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = false
+check_untyped_defs = false

@@ -393,7 +393,7 @@ class OllamaVisionService:
             if isinstance(data, dict) and "tables" in data:
                 return data["tables"]
         except (json.JSONDecodeError, ValueError):
-            pass
+            logger.debug("Ignored exception in logicore/services/ollama_vision.py:%d", 396, exc_info=True)
         logger.warning("Table extraction output was not valid JSON")
         return []
 
@@ -406,7 +406,7 @@ class OllamaVisionService:
             if isinstance(data, dict):
                 return data
         except (json.JSONDecodeError, ValueError):
-            pass
+            logger.debug("Ignored exception in logicore/services/ollama_vision.py:%d", 409, exc_info=True)
         logger.warning("Form extraction output was not valid JSON")
         return {"fields": []}
 
@@ -422,7 +422,7 @@ class OllamaVisionService:
                 defaults.update(data)
                 return defaults
         except (json.JSONDecodeError, ValueError):
-            pass
+            logger.debug("Ignored exception in logicore/services/ollama_vision.py:%d", 425, exc_info=True)
         logger.warning("Metadata extraction output was not valid JSON")
         return {"title": None, "author": None, "date": None,
                 "page_number": None, "document_type": None, "language": None}
@@ -436,7 +436,7 @@ class OllamaVisionService:
             if isinstance(data, dict):
                 return data
         except (json.JSONDecodeError, ValueError):
-            pass
+            logger.debug("Ignored exception in logicore/services/ollama_vision.py:%d", 439, exc_info=True)
         return {
             "confidence": 0.5,
             "issues": ["Could not parse confidence assessment"],

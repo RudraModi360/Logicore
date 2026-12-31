@@ -16,17 +16,18 @@ async def main():
     if not api_key:
         raise RuntimeError("Set NVIDIA_API_KEY in your environment before running simple_chat.py")
 
-    agent = Agent(
-        provider="custom",
-        model="thinkingmachines/inkling-2-mini",
-        api_key=api_key,
-        endpoint="https://integrate.api.nvidia.com/v1/chat/completions",
-        debug=False,
-        telemetry=True,
-        max_iterations=60,
-        save_transcripts=True,
-        # tools=[]
-        model_config={"context_length": 65536, "model_tier": "large"},
+    agent = (
+        Agent(
+            provider="custom",
+            model="thinkingmachines/inkling-2-mini",
+            api_key=api_key,
+            endpoint="https://integrate.api.nvidia.com/v1/chat/completions",
+            max_iterations=60,
+            model_config={"context_length": 65536, "model_tier": "large"},
+        )
+        .configure_telemetry(telemetry=True, debug=False)
+        .configure_context(save_transcripts=True)
+        .configure_tools()
     )
     
     print(f"Using model: {BLUE}{agent.model_name}{RESET}\n")

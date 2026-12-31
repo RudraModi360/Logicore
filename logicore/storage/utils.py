@@ -7,6 +7,8 @@ backends so every storage tier enforces the same safety invariants.
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import hashlib
 import os
@@ -113,7 +115,7 @@ def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
         try:
             os.unlink(tmp_name)
         except OSError:
-            pass
+            logger.debug("Ignored exception in logicore/storage/utils.py:%d", 116, exc_info=True)
         raise
 
 

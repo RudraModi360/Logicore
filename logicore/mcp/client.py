@@ -1,7 +1,10 @@
 import asyncio
 import json
+import logging
 import os
 import shutil
+
+logger = logging.getLogger(__name__)
 from typing import Dict, Any, List
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -48,7 +51,7 @@ class MCPClientManager:
             with open(self.config_path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception as e:
-            print(f"{label('MCP Client', RED)} Error loading config: {e}")
+            logger.error("[MCP Client] Error loading config: %s", e)
             return {}
 
     async def _run_server_connection(
@@ -78,9 +81,7 @@ class MCPClientManager:
                 and self.server_stop_events[server_name].is_set()
             )
             if not is_stopping:
-                print(
-                    f"{label('MCP Client', YELLOW)} Connection error for {server_name}: {e}"
-                )
+                logger.warning("[MCP Client] Connection error for %s: %s", server_name, e)
 
             # Ensure ready_event is set so main thread doesn't hang
             if not ready_event.is_set():
@@ -143,35 +144,25 @@ class MCPClientManager:
                     await asyncio.wait_for(ready_event.wait(), timeout=10.0)
 
                     if server_name in self.sessions:
-                        print(
-                            f"{label('MCP Client', GREEN)} Connected to server: {success(server_name)}"
-                        )
+                        logger.info("[MCP Client] Connected to server: %s", server_name)
 
                         # List tools and map them
                         result = await self.sessions[server_name].list_tools()
-                        print(
-                            f"{label('MCP Client', GREEN)} Found {success(str(len(result.tools)))} tools from {server_name}"
-                        )
+                        logger.info("[MCP Client] Found %d tools from %s", len(result.tools), server_name)
                         for tool in result.tools:
                             self.server_tools_map[tool.name] = server_name
                     else:
-                        print(
-                            f"{label('MCP Client', RED)} Failed to connect to {server_name} (Initialization failed)"
-                        )
+                        logger.error("[MCP Client] Failed to connect to %s (Initialization failed)", server_name)
 
                 except asyncio.TimeoutError:
-                    print(
-                        f"{label('MCP Client', YELLOW)} Timeout connecting to {server_name}"
-                    )
+                    logger.warning("[MCP Client] Timeout connecting to %s", server_name)
                     stop_event.set()
                     task.cancel()
                     self.server_tasks.pop(server_name, None)
                     self.server_stop_events.pop(server_name, None)
 
             except Exception as e:
-                print(
-                    f"{label('MCP Client', RED)} Failed to setup {server_name}: {e}"
-                )
+                logger.error("[MCP Client] Failed to setup %s: %s", server_name, e)
 
     async def get_tools(self) -> List[Dict[str, Any]]:
         """Get all tools from connected servers in OpenAI/Logicore schema format."""
@@ -191,9 +182,7 @@ class MCPClientManager:
                     }
                     all_tools.append(logicore_tool)
             except Exception as e:
-                print(
-                    f"{label('MCP Client', RED)} Error listing tools from {server_name}: {e}"
-                )
+                logger.error("[MCP Client] Error listing tools from %s: %s", server_name, e)
 
         return all_tools
 

@@ -220,7 +220,7 @@ def test_storage_manager_from_backends_agent_attach_and_no_double_upload(tmp_pat
     storage = StorageManager.from_backends(db=db, media=media)
     assert storage.has_db and storage.has_media and not storage.has_snapshot
 
-    agent = Agent(provider=_DummyProvider(), model="dummy-model", tools=[])
+    agent = Agent(provider=_DummyProvider(), model="dummy-model").configure_tools(tools=[])
     agent.gateway = _DummyGateway()
     storage.attach_to(agent)
 
@@ -624,7 +624,11 @@ def test_r06_agent_does_not_mutate_global_workspace_root(tmp_path: Path):
     prev = get_workspace_root()
     set_workspace_root("")
     try:
-        agent = Agent(provider=_DummyProvider(), model="dummy-model", tools=[], workspace_root=str(tmp_path))
+        agent = (
+            Agent(provider=_DummyProvider(), model="dummy-model")
+            .configure_permissions(workspace_root=str(tmp_path))
+            .configure_tools(tools=[])
+        )
         assert agent.workspace_root == str(tmp_path.resolve())
         assert agent.tool_executor.workspace_root == str(tmp_path.resolve())
         assert get_workspace_root() is None

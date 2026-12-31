@@ -9,6 +9,8 @@ long run.
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -108,7 +110,7 @@ class MaintainPass:
         try:
             started = datetime.fromisoformat(str(data.get("ts")))
         except (TypeError, ValueError):
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment/context/telemetry.py:%d", 111, exc_info=True)
         return cls(
             tokens_before=int(data.get("tokens_before") or 0),
             limit=int(data.get("limit") or 0),
@@ -188,7 +190,7 @@ class ContextTelemetry:
             try:
                 self.sink(item.to_dict())
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/runtime/context/experiment/context/telemetry.py:%d", 191, exc_info=True)
         if getattr(self.cfg, "show_context", True):
             print(item.render(), flush=True)
 

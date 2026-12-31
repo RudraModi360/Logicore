@@ -9,6 +9,8 @@ always persist, and reload losslessly as plain dicts/lists.
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import dataclasses
 import json
@@ -52,14 +54,14 @@ def _to_json_safe(obj: Any) -> Any:
         if hasattr(obj, "model_dump"):
             return _to_json_safe(obj.model_dump())
     except Exception:
-        pass
+        logger.debug("Ignored exception in logicore/storage/json_utils.py:%d", 55, exc_info=True)
 
     # Pydantic v1
     try:
         if hasattr(obj, "dict"):
             return _to_json_safe(obj.dict())
     except Exception:
-        pass
+        logger.debug("Ignored exception in logicore/storage/json_utils.py:%d", 62, exc_info=True)
 
     # Anything else: try __dict__, then str() as last resort
     if hasattr(obj, "__dict__"):

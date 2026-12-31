@@ -27,7 +27,7 @@ def _max_media_bytes() -> int:
         if value > 0:
             return value
     except (TypeError, ValueError):
-        pass
+        logger.debug("Ignored exception in logicore/providers/utils.py:%d", 30, exc_info=True)
     return MAX_MEDIA_BYTES_DEFAULT
 
 
@@ -169,7 +169,7 @@ def extract_content(
                                 "data": raw_data
                                 })
                         except Exception:
-                            pass
+                            logger.debug("Ignored exception in logicore/providers/utils.py:%d", 172, exc_info=True)
         return " ".join(text_parts), images
         
     return "", []
@@ -303,7 +303,7 @@ def _active_workspace_root(explicit: Optional[str]) -> Optional[str]:
         if ctx is not None:
             return getattr(ctx, "workspace_root", None)
     except Exception:
-        pass
+        logger.debug("Ignored exception in logicore/providers/utils.py:%d", 306, exc_info=True)
     return None
 
 

@@ -1,6 +1,8 @@
 """Strategy 3: shrink old large tool outputs and call arguments to stubs."""
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import copy
 from typing import Any, Callable, Dict, List, Optional
@@ -89,7 +91,7 @@ class OutputClearStrategy:
                         try:
                             raw_path = self.resolve_attachment(raw_path)
                         except Exception:
-                            pass
+                            logger.debug("Ignored exception in logicore/runtime/context/experiment/context/strategies/clear.py:%d", 92, exc_info=True)
                     cleared_keys.append(raw_path)
             for key in dict.fromkeys(cleared_keys):
                 self.on_clear_file(key)

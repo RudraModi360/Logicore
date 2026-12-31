@@ -12,8 +12,11 @@ runtime should mask/compress for it. Resolution priority:
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, Literal, Optional
+
+logger = logging.getLogger(__name__)
 
 ModelTier = Literal["small", "standard", "large"]
 
@@ -241,10 +244,13 @@ class ModelProfile:
                 tier, LARGE_CONTEXT_LENGTH, model_name=name, source="heuristic",
             )
 
-        print(
-            f"{NOTICE_PREFIX} No explicit model_config provided for '{name}'. "
-            f"Defaulting to standard tier ({DEFAULT_CONTEXT_LENGTH // 1000}k context). "
-            f"Pass model_config={{'context_length': ..., 'model_tier': ...}} for custom optimization."
+        logger.info(
+            "%s No explicit model_config provided for '%s'. "
+            "Defaulting to standard tier (%dk context). "
+            "Pass model_config={'context_length': ..., 'model_tier': ...} for custom optimization.",
+            NOTICE_PREFIX,
+            name,
+            DEFAULT_CONTEXT_LENGTH // 1000,
         )
         return cls._build(
             DEFAULT_TIER, DEFAULT_CONTEXT_LENGTH, model_name=name, source="fallback",

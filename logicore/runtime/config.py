@@ -28,6 +28,8 @@ Usage:
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 from dataclasses import dataclass, field
 from typing import Dict, Any, List, Optional
@@ -365,7 +367,7 @@ class RuntimeConfig:
                 try:
                     return int(val)
                 except ValueError:
-                    pass
+                    logger.debug("Ignored exception in logicore/runtime/config.py:%d", 368, exc_info=True)
             return default
 
         def get_env_float(key: str, default: float) -> float:
@@ -374,7 +376,7 @@ class RuntimeConfig:
                 try:
                     return float(val)
                 except ValueError:
-                    pass
+                    logger.debug("Ignored exception in logicore/runtime/config.py:%d", 377, exc_info=True)
             return default
 
         def get_env_bool(key: str, default: bool) -> bool:

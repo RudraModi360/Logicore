@@ -1,4 +1,4 @@
-from typing import List, Dict, Any, Union, Optional
+from typing import Dict, Any, Union, Optional
 from logicore.providers.base import LLMProvider
 from logicore.agent.base import Agent
 from logicore.config.prompts import get_smart_agent_solo_prompt
@@ -11,43 +11,28 @@ class SmartAgent(Agent):
     """
     A versatile AI Agent optimized for complex reasoning tasks.
 
-    Key Features:
-    - Enhanced reasoning with step-by-step problem solving
-    - Essential tools (web, bash, notes, datetime)
-    - Tool deduplication and smart execution
+    Uses the same minimal 7-argument core constructor as :class:`Agent` and
+    pre-loads the ``"smart"`` tool preset. Chain fluent ``configure_*()`` and
+    ``.use()`` methods for optional telemetry, permissions, context, skills,
+    storage, or persistent memory::
 
-    Tool Loading Strategy:
-    - Uses 'smart' preset by default (~30 tools)
-    - Includes: bash, datetime, notes, think, filesystem, web, cron, tracker, plan tools
-    - Can be customized via tool_preset parameter
+        agent = (
+            SmartAgent(provider="ollama", model="qwen3:8b")
+            .configure_permissions(workspace_root="./repo")
+            .configure_telemetry(telemetry=True, debug=True)
+            .use(storage)
+        )
     """
 
     def __init__(
         self,
         provider: Union[LLMProvider, str] = "ollama",
-        model: str = None,
-        api_key: str = None,
-        endpoint: str = None,
-        system_prompt: str = None,
-        tools: list = None,
-        debug: bool = False,
-        telemetry: bool = False,
+        model: Optional[str] = None,
+        api_key: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        system_prompt: Optional[str] = None,
         max_iterations: int = 40,
-        skills: list = None,
-        workspace_root: str = None,
-        tool_preset: str = "smart",
-        storage=None,
         model_config: Optional[Dict[str, Any]] = None,
-        context_policy: Optional[Dict[str, Any]] = None,
-        context_profile: Optional[str] = None,
-        context_services: Optional[Dict[str, Any]] = None,
-        context_mode: Optional[str] = None,
-        vision: str = "auto",
-        vision_model: Optional[Union[LLMProvider, str]] = None,
-        reasoning_level: str = "medium",
-        save_transcripts: bool = False,
-        custom_instructions: str = "",
-        skill_roots: Optional[List[str]] = None,
     ):
         super().__init__(
             provider=provider,
@@ -55,35 +40,18 @@ class SmartAgent(Agent):
             api_key=api_key,
             endpoint=endpoint,
             system_prompt=system_prompt,
-            role="general",
-            debug=debug,
-            telemetry=telemetry,
             max_iterations=max_iterations,
-            tools=tools,
-            skills=skills,
-            workspace_root=workspace_root,
-            tool_preset=tool_preset,
-            storage=storage,
             model_config=model_config,
-            context_policy=context_policy,
-            context_profile=context_profile,
-            context_services=context_services,
-            context_mode=context_mode,
-            vision=vision,
-            vision_model=vision_model,
-            reasoning_level=reasoning_level,
-            save_transcripts=save_transcripts,
-            custom_instructions=custom_instructions,
-            skill_roots=skill_roots,
         )
+        self.configure_tools(tool_preset="smart")
 
         if not system_prompt:
             self._update_system_message()
 
     def _update_system_message(self):
-        """Set the system prompt for this agent, including skills."""
+        """Set the solo reasoning system prompt for this agent, including skills."""
         model_name = getattr(self.provider, "model_name", "Unknown")
-        tools_for_prompt = self.internal_tools if hasattr(self, 'internal_tools') else []
+        tools_for_prompt = self.internal_tools if hasattr(self, "internal_tools") else []
 
         base_prompt = get_smart_agent_solo_prompt(
             model_name=model_name,
@@ -94,15 +62,44 @@ class SmartAgent(Agent):
 
         self._custom_system_message = base_prompt
         self.default_system_message = base_prompt
-        
-        # Rebuild with skills if any are loaded
+
         if self.skills:
             self._rebuild_system_prompt_with_tools()
 
+    def configure_prompt(
+        self,
+        *,
+        role: Optional[str] = None,
+        custom_instructions: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+    ) -> "SmartAgent":
+        super().configure_prompt(
+            role=role,
+            custom_instructions=custom_instructions,
+            system_prompt=system_prompt,
+        )
+        if system_prompt is None:
+            self._update_system_message()
+        return self
+
+    def configure_permissions(
+        self,
+        *,
+        approval_timeout: Optional[float] = 120.0,
+        allow_tools: Optional[set] = None,
+        workspace_root: Optional[str] = None,
+    ) -> "SmartAgent":
+        super().configure_permissions(
+            approval_timeout=approval_timeout,
+            allow_tools=allow_tools,
+            workspace_root=workspace_root,
+        )
+        if workspace_root is not None:
+            self._update_system_message()
+        return self
+
     async def reason(self, problem: str, session_id: str = None) -> str:
-        """
-        Explicitly request step-by-step reasoning for a problem.
-        """
+        """Explicitly request step-by-step reasoning for a problem."""
         prompt = f"""Please think through this problem step by step using the 'think' tool:
 
 {problem}

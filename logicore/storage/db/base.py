@@ -208,3 +208,36 @@ class DatabaseBackend(ABC):
             estimated_cost_usd=estimated_cost_usd,
             cost_status=cost_status,
         )
+
+    def save_execution_log(
+        self,
+        session_id: str,
+        entries: List[str],
+        *,
+        max_entries: int = 200,
+    ) -> None:
+        """Persist bounded execution log entries for a session.
+
+        Default stores ``_execution_log`` inside the session's JSON ``context``
+        metadata so thin custom/cloud ``DatabaseBackend`` subclasses get
+        execution-log persistence automatically with zero extra required methods.
+        Override to write into a dedicated logs table or cloud log store.
+        """
+        if not self.session_exists(session_id):
+            return
+        meta = dict(self.load_metadata(session_id) or {})
+        meta["_execution_log"] = list(entries[-max_entries:]) if max_entries > 0 else list(entries)
+        self.update_session(session_id, context=json.dumps(meta))
+
+    def load_execution_log(self, session_id: str) -> List[str]:
+        """Load persisted execution log entries for a session.
+
+        Default reads ``_execution_log`` from ``load_metadata(session_id)``.
+        Override when storing logs in a dedicated table or cloud store.
+        """
+        meta = self.load_metadata(session_id)
+        if not isinstance(meta, dict):
+            return []
+        raw = meta.get("_execution_log")
+        return [str(item) for item in raw] if isinstance(raw, list) else []
+

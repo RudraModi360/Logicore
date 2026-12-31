@@ -187,7 +187,7 @@ class ProviderGateway(ABC):
             try:
                 await task
             except (asyncio.CancelledError, Exception):
-                pass
+                logger.debug("Ignored exception in logicore/gateway/base.py:%d", 190, exc_info=True)
 
 
 def invalid_json_args(raw_args: str, exc: Exception) -> Dict[str, Any]:
@@ -324,7 +324,7 @@ async def _async_iter_stream(aiter, on_event=None, *, idle_timeout: float = STRE
                 try:
                     await next_task
                 except BaseException:
-                    pass
+                    logger.debug("Ignored exception in logicore/gateway/base.py:%d", 327, exc_info=True)
                 raise StreamIdleTimeout(
                     f"stream idle timeout: no chunk for {idle_timeout:.0f}s"
                 )
@@ -773,7 +773,7 @@ def _serialize_tool_call_arguments(messages: List[Dict[str, Any]]) -> List[Dict[
                         func["arguments"] = json.dumps(args)
                         tc["function"] = func
                     except (TypeError, ValueError):
-                        pass
+                        logger.debug("Ignored exception in logicore/gateway/base.py:%d", 776, exc_info=True)
             fixed_calls.append(tc)
         new_msg = dict(msg)
         new_msg["tool_calls"] = fixed_calls
@@ -811,7 +811,7 @@ def _convert_local_images_to_base64(messages: List[Dict[str, Any]]) -> List[Dict
                                 encoded = base64.b64encode(data).decode("utf-8")
                                 new_part["image_url"] = {"url": f"data:{mime_type};base64,{encoded}"}
                             except Exception:
-                                pass
+                                logger.debug("Ignored exception in logicore/gateway/base.py:%d", 814, exc_info=True)
                     new_content.append(new_part)
                 elif isinstance(part, dict) and part.get("type") == "image":
                     data = part.get("data", "")
@@ -1011,7 +1011,7 @@ def extract_tool_calls_from_text(
         try:
             candidates.append(_json_loads_object(stripped))
         except (ValueError, TypeError):
-            pass
+            logger.debug("Ignored exception in logicore/gateway/base.py:%d", 1014, exc_info=True)
 
     # Later blocks are the model's most recent intent → try them first.
     recovered: List[Dict[str, Any]] = []

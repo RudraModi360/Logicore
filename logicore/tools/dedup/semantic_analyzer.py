@@ -12,6 +12,8 @@ Example: search_files(pattern="TODO", directory="./src")
       == search_files(pattern="todo", directory="./src", case_sensitive=False)
          (semantic match — handled here)
 """
+import logging
+logger = logging.getLogger(__name__)
 
 import os
 import re
@@ -49,7 +51,7 @@ class SemanticAnalyzer:
             if handler:
                 return handler(args)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/tools/dedup/semantic_analyzer.py:%d", 52, exc_info=True)
 
         return None
 

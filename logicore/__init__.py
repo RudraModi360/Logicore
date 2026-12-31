@@ -1,6 +1,7 @@
 __version__ = "1.0.3"
 
 from .agent.base import Agent
+from .agent.plugin import AgentPlugin
 from .agent.tool_executor import ToolExecutor
 from .agent.chat_orchestrator import ChatOrchestrator
 from .agent.input_enricher import InputEnricher
@@ -41,6 +42,7 @@ def __getattr__(name: str):
 __all__ = [
     # Core Agent
     "Agent",
+    "AgentPlugin",
     "ToolExecutor",
     "ChatOrchestrator",
     "InputEnricher",

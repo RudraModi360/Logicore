@@ -10,6 +10,8 @@ aliases (``path``, ``offset``/``limit``, ``dir``, ``pattern``, ``query``, ``fetc
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import hashlib
 import json
@@ -141,7 +143,7 @@ def is_read_only_tool(
             if tool is not None and hasattr(tool, "is_read_only"):
                 return bool(tool.is_read_only(args if isinstance(args, dict) else {}))
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/agent/semantic_loop_guard.py:%d", 144, exc_info=True)
     return False
 
 
@@ -554,7 +556,7 @@ class SemanticLoopGuard:
                 try:
                     return self.store.attachment_path(norm_slash)
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception in logicore/agent/semantic_loop_guard.py:%d", 557, exc_info=True)
         if os.path.isabs(text):
             return os.path.abspath(text)
         root = self.workspace_root or os.getcwd()
@@ -958,7 +960,7 @@ class SemanticLoopGuard:
                                 created=(before_v is None), edit=False,
                             )
                         except Exception:
-                            pass
+                            logger.debug("Ignored exception in logicore/agent/semantic_loop_guard.py:%d", 961, exc_info=True)
                         if self.history is not None:
                             try:
                                 from logicore.runtime.context.experiment.context.strategies.freshness import (
@@ -971,7 +973,7 @@ class SemanticLoopGuard:
                                     on_stub=getattr(self.files, "bump_eviction", None),
                                 )
                             except Exception:
-                                pass
+                                logger.debug("Ignored exception in logicore/agent/semantic_loop_guard.py:%d", 974, exc_info=True)
                 self.clear_loop_keys()
                 entry = None
 
@@ -1031,7 +1033,7 @@ class SemanticLoopGuard:
                                 try:
                                     self.files.note_read(resolved_r, s_line, e_line, tot_r, ver_r)
                                 except Exception:
-                                    pass
+                                    logger.debug("Ignored exception in logicore/agent/semantic_loop_guard.py:%d", 1034, exc_info=True)
                 if out_line_target and name != "read_file":
                     nums_now = output_line_numbers(text)[:50]
                     if nums_now:
@@ -1049,7 +1051,7 @@ class SemanticLoopGuard:
                                         try:
                                             self.files.note_read(resolved_o, n_line, n_line, tot_o, ver_o)
                                         except Exception:
-                                            pass
+                                            logger.debug("Ignored exception in logicore/agent/semantic_loop_guard.py:%d", 1052, exc_info=True)
             if ok and name in WORKSPACE_WRITE_TOOLS:
                 farg_w = _get_file_arg(args)
                 if farg_w:
@@ -1428,7 +1430,7 @@ class SemanticLoopGuard:
                 cur_step = step_number or int(getattr(self.state, "step", 0) or 0)
                 self.state.record_step(cur_step, name, coarse, step_outcome, step_delta)
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/agent/semantic_loop_guard.py:%d", 1431, exc_info=True)
 
         meta["ok"] = ok
         if blocked:

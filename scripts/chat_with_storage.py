@@ -12,7 +12,12 @@ _db_url = os.environ.get("LOGICORE_STORAGE_DB_URL", "")
 if _db_url:
     _storage_kwargs["url"] = _db_url
 storage = create_storage(**_storage_kwargs)
-agent = Agent(provider="ollama", model="gpt-oss:20b-cloud", storage=storage, debug=True, telemetry=True)
+agent = (
+    Agent(provider="ollama", model="gpt-oss:20b-cloud")
+    .configure_telemetry(telemetry=True, debug=True)
+    .configure_tools()
+    .use(storage)
+)
 sid = agent.create_session(session_id='session-70a9a4f8')
 
 print(f"Session: {sid}  |  Type 'quit' to exit\n")

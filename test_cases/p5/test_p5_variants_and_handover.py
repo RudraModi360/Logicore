@@ -71,7 +71,7 @@ class TestCleanupAndPackaging:
         assert cfg.planner.storage_dir
 
     def test_agent_no_longer_instantiates_dead_context_ownership_adapter(self, tmp_path):
-        a = Agent(provider=_DummyProvider(), workspace_root=str(tmp_path), tools=[])
+        a = Agent(provider=_DummyProvider()).configure_permissions(workspace_root=str(tmp_path)).configure_tools(tools=[])
         assert not hasattr(a, "_context_ownership")
         assert not hasattr(a, "_core_context_engine")
         assert not hasattr(a, "context_store")
@@ -84,26 +84,25 @@ class TestUnifiedAgentVariants:
     def test_all_variants_accept_unified_p1_to_p4_kwargs(self, tmp_path, variant_cls):
         skill_dir = tmp_path / "custom_skills"
         skill_dir.mkdir()
-        kwargs = dict(
-            provider=_DummyProvider(),
-            workspace_root=str(tmp_path),
-            context_profile="compact",
-            context_mode="experiment",
-            vision="auto",
-            reasoning_level="low",
-            save_transcripts=False,
-            custom_instructions="Keep answers brief.",
-            skill_roots=[str(skill_dir)],
+        if variant_cls is BasicAgent:
+            obj = variant_cls(name="Helper", description="Test helper", provider=_DummyProvider())
+        else:
+            obj = variant_cls(provider=_DummyProvider())
+        (
+            obj.configure_permissions(workspace_root=str(tmp_path))
+            .configure_context(context_profile="compact", context_mode="experiment", save_transcripts=False)
+            .configure_vision(vision="auto")
+            .configure_reasoning("low")
+            .configure_prompt(custom_instructions="Keep answers brief.")
+            .configure_skills(skill_roots=[str(skill_dir)])
         )
         if variant_cls is BasicAgent:
-            obj = variant_cls(name="Helper", description="Test helper", **kwargs)
             core = obj.agent
             assert "logicore bot" not in obj.system_prompt.lower()
             assert "Keep answers brief." in obj.system_prompt
             assert "## Runtime Environment" in obj.system_prompt
             assert len(obj.system_prompt) < 3000
         else:
-            obj = variant_cls(**kwargs)
             core = obj
 
         assert core.context_profile == "compact"
@@ -123,13 +122,15 @@ class TestUnifiedAgentVariants:
         def multiply(a: int, b: int) -> dict:
             return {"success": True, "content": str(a * b)}
 
-        bot = create_agent(
-            name="MathBot",
-            description="Performs exact multiplication.",
-            tools=[multiply, "load_skill"],
-            provider=_DummyProvider(),
-            workspace_root=str(ws),
-            custom_instructions="Show the exact product.",
+        bot = (
+            create_agent(
+                name="MathBot",
+                description="Performs exact multiplication.",
+                tools=[multiply, "load_skill"],
+                provider=_DummyProvider(),
+            )
+            .configure_permissions(workspace_root=str(ws))
+            .configure_prompt(custom_instructions="Show the exact product.")
         )
         # Note: BasicAgent passes custom tools cleanly; replace gateway for offline E2E check.
         gw = _ScriptedGW([

@@ -9,6 +9,8 @@ Provides runtime control over reasoning depth, including:
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import re
 from dataclasses import dataclass, field
@@ -102,7 +104,7 @@ class ReasoningController:
             try:
                 callback(old_level, level)
             except Exception:
-                pass  # Don't fail on callback errors
+                logger.debug("Ignored exception in logicore/runtime/reasoning/controller.py:%d", 105, exc_info=True)  # Don't fail on callback errors
     
     def escalate(self, reason: str = "complexity_detected") -> ReasoningLevel:
         """

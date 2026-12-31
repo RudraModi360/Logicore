@@ -1,6 +1,7 @@
 from typing import Dict, Any, List, Optional, Set
 import json
 import logging
+import threading
 
 from .base import BaseTool, ToolResult
 
@@ -142,6 +143,86 @@ TOOL_CATEGORIES = {
     "skill": ["load_skill"],
 }
 
+def _all_tool_classes() -> Dict[str, Any]:
+    """Map of built-in tool name -> tool class (no instances created)."""
+    # Import task tools from the tasks module
+    from logicore.tasks.tools import TaskCreateTool, TaskGetTool, TaskUpdateTool, TaskListTool, TaskNextTool
+
+    return {
+        # Task Management (registered first for prompt priority)
+        "task_create": TaskCreateTool,
+        "task_get": TaskGetTool,
+        "task_update": TaskUpdateTool,
+        "task_list": TaskListTool,
+        "task_next": TaskNextTool,
+        # Filesystem
+        "read_file": ReadFileTool,
+        "write_file": WriteFileTool,
+        "write_file_chunked": WriteFileChunkedTool,
+        "edit_file": EditFileTool,
+        "delete_file": DeleteFileTool,
+        "list_files": ListFilesTool,
+        "search_files": SearchFilesTool,
+        "search_text": SearchTextTool,
+        # Compaction-proof Working Memory
+        "update_plan": UpdatePlanTool,
+        "mark_milestone": MarkMilestoneTool,
+        "save_note": SaveNoteTool,
+        "search_history": SearchHistoryTool,
+        "read_history": ReadHistoryTool,
+        # Execution: only `bash` (BashTool) is registered.
+        # execution.py's _BashEngine is its internal engine,
+        # not a separately exposed tool.
+        # Process management
+        "list_processes": ListProcessesTool,
+        "kill_process": KillProcessTool,
+        "get_process_info": GetProcessInfoTool,
+        "get_process_output": GetProcessOutputTool,
+        "tail_process_output": TailProcessOutputTool,
+        "watch_process": WatchProcessTool,
+        # Web
+        "web_search": WebSearchTool,
+        "image_search": ImageSearchTool,
+        "url_fetch": UrlFetchTool,
+        # Git
+        "git_command": GitCommandTool,
+        # Document & Vision
+        "read_document": ReadDocumentTool,
+        "convert_document": ConvertDocumentTool,
+        "view_image": ViewImageTool,
+        # Media
+        "media_search": MediaSearchTool,
+        # Cron
+        "add_cron_job": AddCronJobTool,
+        "list_cron_jobs": ListCronJobsTool,
+        "remove_cron_job": RemoveCronJobTool,
+        "get_crons": GetCronsTool,
+        # SmartAgent specific tools
+        "bash": BashTool,
+        "datetime": DateTimeTool,
+        "notes": NotesTool,
+        "think": ThinkTool,
+        # Plan
+        "enter_plan_mode": EnterPlanModeTool,
+        "submit_plan": SubmitPlanTool,
+        "exit_plan_mode": ExitPlanModeTool,
+        "update_plan_progress": UpdatePlanProgressTool,
+        "view_plan": ViewPlanTool,
+        # Skill Management
+        "load_skill": LoadSkillTool,
+    }
+
+
+def get_tool_class(name: str):
+    """Return the built-in tool class for ``name`` without building a registry."""
+    return _all_tool_classes().get(name)
+
+
+def builtin_tool_names() -> List[str]:
+    """Return all built-in tool names without instantiating any tool."""
+    return list(_all_tool_classes().keys())
+
+
 class ToolRegistry:
     def __init__(self, preset: Optional[str] = None, enabled_tools: Optional[List[str]] = None, disabled_tools: Optional[List[str]] = None):
         """
@@ -154,74 +235,8 @@ class ToolRegistry:
         """
         self._tools: Dict[str, BaseTool] = {}
         
-        # Store all tool classes for lazy registration
-        # Import task tools from the tasks module
-        from logicore.tasks.tools import TaskCreateTool, TaskGetTool, TaskUpdateTool, TaskListTool, TaskNextTool
-        
-        all_tool_classes = {
-            # Task Management (registered first for prompt priority)
-            "task_create": TaskCreateTool,
-            "task_get": TaskGetTool,
-            "task_update": TaskUpdateTool,
-            "task_list": TaskListTool,
-            "task_next": TaskNextTool,
-            # Filesystem
-            "read_file": ReadFileTool,
-            "write_file": WriteFileTool,
-            "write_file_chunked": WriteFileChunkedTool,
-            "edit_file": EditFileTool,
-            "delete_file": DeleteFileTool,
-            "list_files": ListFilesTool,
-            "search_files": SearchFilesTool,
-            "search_text": SearchTextTool,
-            # Compaction-proof Working Memory
-            "update_plan": UpdatePlanTool,
-            "mark_milestone": MarkMilestoneTool,
-            "save_note": SaveNoteTool,
-            "search_history": SearchHistoryTool,
-            "read_history": ReadHistoryTool,
-            # Execution: only `bash` (BashTool) is registered.
-            # execution.py's _BashEngine is its internal engine,
-            # not a separately exposed tool.
-            # Process management
-            "list_processes": ListProcessesTool,
-            "kill_process": KillProcessTool,
-            "get_process_info": GetProcessInfoTool,
-            "get_process_output": GetProcessOutputTool,
-            "tail_process_output": TailProcessOutputTool,
-            "watch_process": WatchProcessTool,
-            # Web
-            "web_search": WebSearchTool,
-            "image_search": ImageSearchTool,
-            "url_fetch": UrlFetchTool,
-            # Git
-            "git_command": GitCommandTool,
-            # Document & Vision
-            "read_document": ReadDocumentTool,
-            "convert_document": ConvertDocumentTool,
-            "view_image": ViewImageTool,
-            # Media
-            "media_search": MediaSearchTool,
-            # Cron
-            "add_cron_job": AddCronJobTool,
-            "list_cron_jobs": ListCronJobsTool,
-            "remove_cron_job": RemoveCronJobTool,
-            "get_crons": GetCronsTool,
-            # SmartAgent specific tools
-            "bash": BashTool,
-            "datetime": DateTimeTool,
-            "notes": NotesTool,
-            "think": ThinkTool,
-            # Plan
-            "enter_plan_mode": EnterPlanModeTool,
-            "submit_plan": SubmitPlanTool,
-            "exit_plan_mode": ExitPlanModeTool,
-            "update_plan_progress": UpdatePlanProgressTool,
-            "view_plan": ViewPlanTool,
-            # Skill Management
-            "load_skill": LoadSkillTool,
-        }
-        
+        all_tool_classes = _all_tool_classes()
+
         # Determine which tools to register
         if enabled_tools is not None:
             # Explicit list of tools to enable
@@ -333,22 +348,44 @@ class ToolRegistry:
     def has_tool(self, name: str) -> bool:
         return name in self._tools
 
-# Global registry instance (default: all tools)
-registry = ToolRegistry()
+# Global registries are created lazily on first access (PEP 562) so that
+# importing this module — and therefore `import logicore` — instantiates
+# no tools and triggers no tool-constructor side effects.
+_LAZY_REGISTRIES: Dict[str, Optional[Dict[str, Any]]] = {
+    "registry": None,
+    "lightweight_registry": {"preset": "lightweight"},
+    "smart_registry": {"preset": "smart"},
+    "copilot_registry": {"preset": "copilot"},
+}
+_registry_instances: Dict[str, ToolRegistry] = {}
+_registry_lock = threading.Lock()
 
-# Preset registries
-lightweight_registry = ToolRegistry(preset="lightweight")
-smart_registry = ToolRegistry(preset="smart")
-copilot_registry = ToolRegistry(preset="copilot")
+
+def _get_lazy_registry(name: str) -> ToolRegistry:
+    with _registry_lock:
+        instance = _registry_instances.get(name)
+        if instance is None:
+            kwargs = _LAZY_REGISTRIES[name] or {}
+            instance = ToolRegistry(**kwargs)
+            _registry_instances[name] = instance
+        globals()[name] = instance
+        return instance
+
+
+def __getattr__(name: str):
+    if name in _LAZY_REGISTRIES:
+        return _get_lazy_registry(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def execute_tool(tool_name: str, tool_args: Dict[str, Any]) -> ToolResult:
-    return registry.execute_tool(tool_name, tool_args)
+    return _get_lazy_registry("registry").execute_tool(tool_name, tool_args)
 
 def execute_tool_lightweight(tool_name: str, tool_args: Dict[str, Any]) -> ToolResult:
-    return lightweight_registry.execute_tool(tool_name, tool_args)
+    return _get_lazy_registry("lightweight_registry").execute_tool(tool_name, tool_args)
 
 def execute_tool_smart(tool_name: str, tool_args: Dict[str, Any]) -> ToolResult:
-    return smart_registry.execute_tool(tool_name, tool_args)
+    return _get_lazy_registry("smart_registry").execute_tool(tool_name, tool_args)
 
 # Tool categories
 SAFE_TOOLS = [

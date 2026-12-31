@@ -1,6 +1,8 @@
 """File-system primitives: range merging, atomic writes, versions and path keys."""
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import hashlib
 import os
@@ -30,13 +32,13 @@ def atomic_write_bytes(path: str, data: bytes) -> None:
             try:
                 shutil.copymode(path, tmp)
             except OSError:
-                pass
+                logger.debug("Ignored exception in logicore/runtime/context/experiment/utilities/files.py:%d", 33, exc_info=True)
         os.replace(tmp, path)
     except Exception:
         try:
             os.unlink(tmp)
         except OSError:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment/utilities/files.py:%d", 39, exc_info=True)
         raise
 
 

@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger(__name__)
 import subprocess
 import os
 import sys
@@ -36,7 +38,7 @@ def _terminate_process_tree(process: subprocess.Popen, grace_seconds: float = 0.
             try:
                 process.kill()
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/tools/execution.py:%d", 39, exc_info=True)
         return
     # POSIX: kill the entire process group created via start_new_session=True
     try:
@@ -52,7 +54,7 @@ def _terminate_process_tree(process: subprocess.Popen, grace_seconds: float = 0.
         try:
             process.kill()
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/tools/execution.py:%d", 55, exc_info=True)
 
 
 def _trim_incomplete_utf8(data: bytes) -> bytes:
@@ -117,14 +119,14 @@ class BackgroundProcessManager:
                         try:
                             self._output_buffers[proc_id][stream_name].put_nowait(decoded_line)
                         except queue.Full:
-                            pass
+                            logger.debug("Ignored exception in logicore/tools/execution.py:%d", 120, exc_info=True)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/tools/execution.py:%d", 122, exc_info=True)
         finally:
             try:
                 stream.close()
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/tools/execution.py:%d", 127, exc_info=True)
     
     def start_process(self, cmd_list: List[str], cwd: str = None, shell: str = "powershell") -> str:
         """
@@ -364,7 +366,7 @@ class BackgroundProcessManager:
                 try:
                     process.kill()
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception in logicore/tools/execution.py:%d", 367, exc_info=True)
             with self._lock:
                 if proc_id in self._process_info:
                     self._process_info[proc_id]["status"] = "killed"
@@ -887,7 +889,7 @@ def _short_cwd(cwd: str) -> str:
                 rel = os.path.relpath(real_cwd, ws)
                 return "." if rel == "." else rel
     except Exception:
-        pass
+        logger.debug("Ignored exception in logicore/tools/execution.py:%d", 890, exc_info=True)
     return os.path.basename(cwd) or cwd
 
 
@@ -1048,13 +1050,13 @@ def _stream_subprocess(
                     break
                 out_q.put((stream_name, chunk))
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/tools/execution.py:%d", 1051, exc_info=True)
         finally:
             out_q.put((stream_name, None))
             try:
                 stream.close()
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/tools/execution.py:%d", 1057, exc_info=True)
 
     is_windows = platform.system().lower() == "windows"
     popen_kwargs: Dict[str, Any] = {
@@ -1121,7 +1123,7 @@ def _stream_subprocess(
                             {"stream": stream_name, "line": raw_line.decode("utf-8", errors="replace").rstrip("\r")},
                         ))
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/tools/execution.py:%d", 1124, exc_info=True)
     finally:
         if process.poll() is None:
             remaining = deadline - time.monotonic()
@@ -1133,7 +1135,7 @@ def _stream_subprocess(
                 try:
                     process.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
-                    pass
+                    logger.debug("Ignored exception in logicore/tools/execution.py:%d", 1136, exc_info=True)
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)
 

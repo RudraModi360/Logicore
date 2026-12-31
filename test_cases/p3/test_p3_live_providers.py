@@ -67,14 +67,11 @@ def test_live_p3_groq_parallel_reads_and_write(tmp_path: Path):
         pytest.skip("GROQ_API_KEY missing")
     _make_workspace(tmp_path)
     model = env.get("LOGICORE_GROQ_MODEL", "openai/gpt-oss-20b")
-    agent = Agent(
-        provider="groq",
-        model=model,
-        api_key=key,
-        workspace_root=str(tmp_path),
-        tools=["read_file", "write_file", "search_text", "list_files", "bash"],
-        max_iterations=12,
-        save_transcripts=False,
+    agent = (
+        Agent(provider="groq", model=model, api_key=key, max_iterations=12)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "write_file", "search_text", "list_files", "bash"])
     )
     asyncio.run(_run_three_file_and_write_check(agent, tmp_path, "live-p3-groq"))
 
@@ -87,14 +84,11 @@ def test_live_p3_gemini_parallel_reads_and_write(tmp_path: Path):
         pytest.skip("GEMINI_API_KEY missing")
     _make_workspace(tmp_path)
     model = env.get("LOGICORE_GEMINI_MODEL", "gemini-3.1-flash-lite")
-    agent = Agent(
-        provider="gemini",
-        model=model,
-        api_key=key,
-        workspace_root=str(tmp_path),
-        tools=["read_file", "write_file", "search_text", "list_files", "bash"],
-        max_iterations=12,
-        save_transcripts=False,
+    agent = (
+        Agent(provider="gemini", model=model, api_key=key, max_iterations=12)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "write_file", "search_text", "list_files", "bash"])
     )
     asyncio.run(_run_three_file_and_write_check(agent, tmp_path, "live-p3-gemini"))
 
@@ -107,15 +101,11 @@ def test_live_p3_azure_parallel_reads_and_write(tmp_path: Path):
         pytest.skip("AZURE_API_KEY / AZURE_API_ENDPOINT missing")
     _make_workspace(tmp_path)
     model = env.get("LOGICORE_AZURE_MODEL", "DeepSeek-V4.1-Flash-1017")
-    agent = Agent(
-        provider="azure",
-        model=model,
-        api_key=key,
-        endpoint=ep,
-        workspace_root=str(tmp_path),
-        tools=["read_file", "write_file", "search_text", "list_files", "bash"],
-        max_iterations=12,
-        save_transcripts=False,
+    agent = (
+        Agent(provider="azure", model=model, api_key=key, endpoint=ep, max_iterations=12)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "write_file", "search_text", "list_files", "bash"])
     )
     asyncio.run(_run_three_file_and_write_check(agent, tmp_path, "live-p3-azure"))
 
@@ -136,13 +126,11 @@ def test_live_p3_ollama_local_parallel_reads_and_write(tmp_path: Path):
         pytest.skip("No Ollama models installed")
     _make_workspace(tmp_path)
     model = os.environ.get("LOGICORE_OLLAMA_MODEL") or models[0]
-    agent = Agent(
-        provider="ollama",
-        model=model,
-        workspace_root=str(tmp_path),
-        tools=["read_file", "write_file", "search_text", "list_files", "bash"],
-        reasoning_level="off",
-        max_iterations=12,
-        save_transcripts=False,
+    agent = (
+        Agent(provider="ollama", model=model, max_iterations=12)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_reasoning("off")
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "write_file", "search_text", "list_files", "bash"])
     )
     asyncio.run(_run_three_file_and_write_check(agent, tmp_path, "live-p3-ollama"))

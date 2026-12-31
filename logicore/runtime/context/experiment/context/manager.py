@@ -1,6 +1,8 @@
 """ContextManager: composes the text-context strategies into the maintain() pipeline."""
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import hashlib
 import json
@@ -251,7 +253,7 @@ class ContextManager:
             try:
                 self._on_compact(True)
             except Exception:
-                pass  # compaction callbacks must never break prepare
+                logger.debug("Ignored exception in logicore/runtime/context/experiment/context/manager.py:%d", 254, exc_info=True)  # compaction callbacks must never break prepare
         if report is not None and changed:
             mem_chars = len(self.state.summary) + sum(len(e.get("text") or "") for e in self.state.episodic)
             report.compressed(folded=max(0, messages_before - len(history)), kept=len(history),

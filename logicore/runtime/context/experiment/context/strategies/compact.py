@@ -1,6 +1,8 @@
 """Strategy 4: fold the oldest whole units into episodic memory + active working summary."""
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -59,7 +61,7 @@ class CompactionStrategy:
                     try:
                         raw = self.resolve_attachment(raw)
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/runtime/context/experiment/context/strategies/compact.py:%d", 62, exc_info=True)
                 keys.add(raw)
         return keys
 

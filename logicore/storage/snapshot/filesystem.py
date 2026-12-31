@@ -7,6 +7,8 @@ Each session gets:
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import json
 import re
@@ -71,7 +73,7 @@ class FilesystemSnapshotBackend(SnapshotBackend):
             try:
                 old_file.unlink()
             except OSError:
-                pass
+                logger.debug("Ignored exception in logicore/storage/snapshot/filesystem.py:%d", 74, exc_info=True)
 
     def load_snapshot(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Load the latest session snapshot manifest."""

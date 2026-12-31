@@ -853,9 +853,12 @@ def test_dead_exported_symbols():
 
         # Collect all names defined in this module
         defined: set[str] = set()
+        has_getattr = False
         for node in ast.iter_child_nodes(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 defined.add(node.name)
+                if node.name == "__getattr__":
+                    has_getattr = True
             elif isinstance(node, ast.ClassDef):
                 defined.add(node.name)
             elif isinstance(node, ast.Assign):
@@ -872,6 +875,14 @@ def test_dead_exported_symbols():
                         continue
                     name = alias.asname or alias.name
                     defined.add(name)
+
+        # Support PEP 562 lazy export dicts (e.g., _LAZY, _LAZY_PROVIDERS)
+        if has_getattr:
+            for node in ast.iter_child_nodes(tree):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+                    for key in node.value.keys:
+                        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                            defined.add(key.value)
 
         # Check for missing exports
         for name in all_names:

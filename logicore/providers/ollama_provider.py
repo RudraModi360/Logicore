@@ -1,5 +1,8 @@
+import logging
 import ollama
 from typing import Optional, Dict, Any
+
+logger = logging.getLogger(__name__)
 from .base import LLMProvider, ProviderCapability
 from logicore.providers.utils import extract_openai_capabilities
 
@@ -79,7 +82,7 @@ class OllamaProvider(LLMProvider):
                 else getattr(model, "context_length", None)
             )
             if isinstance(context_length, int) and context_length > 0:
-                print(f"[Ollama] Model: {name} | Context: {context_length}")
+                logger.info("[Ollama] Model: %s | Context: %d", name, context_length)
                 return context_length
         return None
 
@@ -99,10 +102,10 @@ class OllamaProvider(LLMProvider):
                 for m in local_models.get('models', [])
             )
             if not model_exists:
-                print(f"[Ollama] Pulling model: {self.model_name}...")
+                logger.info("[Ollama] Pulling model: %s...", self.model_name)
                 self.client.pull(self.model_name)
                 return True
             return False
         except Exception as e:
-            print(f"[Ollama] Error pulling model {self.model_name}: {e}")
+            logger.error("[Ollama] Error pulling model %s: %s", self.model_name, e)
             return False

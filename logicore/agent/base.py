@@ -25,7 +25,7 @@ from logicore.providers.base import LLMProvider
 from logicore.providers.factory import create_provider
 from logicore.config import settings
 from logicore.gateway.gateway import ProviderGateway, get_resilient_gateway
-from logicore.tools import ALL_TOOL_SCHEMAS, SAFE_TOOLS, TOOL_PRESETS, ALWAYS_ON_TOOLS
+from logicore.tools.registry import SAFE_TOOLS, TOOL_PRESETS, ALWAYS_ON_TOOLS
 from logicore.config.prompts import get_system_prompt
 from logicore.skills import Skill, SkillLoader
 from logicore.telemetry.tracker import TelemetryTracker
@@ -33,6 +33,12 @@ from logicore.agent.session import AgentSession
 from logicore.agent.tool_executor import ToolExecutor
 from logicore.agent.chat_orchestrator import ChatOrchestrator
 from logicore.agent.input_enricher import InputEnricher
+from logicore.agent import (
+    execution_summary as _exec_summary,
+    skill_manager as _skill_mgr,
+    storage_bridge as _storage_bridge,
+    tool_registrar as _tool_reg,
+)
 from logicore.stream.emitter import StreamEmitter
 from logicore.stream.result import AgentRunResult
 from logicore.stream.events import StreamEvent, StreamEventType
@@ -54,54 +60,12 @@ class Agent:
     def __init__(
         self,
         provider: Union[LLMProvider, str] = "ollama",
-        model: str = None,
-        api_key: str = None,
-        endpoint: str = None,
-        system_prompt: str = None,
-        role: str = "general",
-        debug: bool = False,
-        tools: list = None,
-        tool_preset: str = None,
+        model: Optional[str] = None,
+        api_key: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        system_prompt: Optional[str] = None,
         max_iterations: int = 40,
-        telemetry: bool = False,
-        skills: list = None,
-        workspace_root: str = None,
-        reasoning_level: str = "medium",
-        plan_mode: bool = False,
-        load_plan_tools: bool = False,
-        agent_id: str = None,
-        approval_timeout: float = 120.0,
-        allow_tools: set = None,
-        # Model profile override (Plan 01): {"context_length": int, "model_tier": str}
         model_config: Optional[Dict[str, Any]] = None,
-        # Context v2 configuration (S2): global policy, session profile, services, mode
-        context_policy: Optional[Dict[str, Any]] = None,
-        context_profile: Optional[str] = None,
-        context_services: Optional[Dict[str, Any]] = None,
-        context_mode: Optional[str] = None,
-        # Vision pipeline (P2): mode is "auto" | "on" | "off"; vision_model
-        # optionally routes turns carrying images to a dedicated vision model.
-        vision: str = "auto",
-        vision_model: Optional[Union[LLMProvider, str]] = None,
-        # Experiment context debugging: when True, per-prepare wire dumps,
-        # summarizer captures and full transcripts are kept on disk under
-        # the session's context_experiment dir. Env LOGICORE_SAVE_TRANSCRIPTS
-        # (when set) overrides this.
-        save_transcripts: bool = False,
-        # Storage (optional — enables session persistence)
-        storage=None,
-        # Optional compact custom instructions appended cleanly to modular/default prompts
-        custom_instructions: str = "",
-        # Optional extra skill root directories searched by load_skill
-        skill_roots: Optional[List[str]] = None,
-        # Composable components (optional overrides)
-        tool_executor: Optional[ToolExecutor] = None,
-        chat_orchestrator: Optional[ChatOrchestrator] = None,
-        input_enricher: Optional[InputEnricher] = None,
-        # Persistent memory v2 (optional — opt-in PersistentMemory plugin;
-        # zero threads/hooks/tools/disk when omitted). Keyword placed last
-        # to preserve positional compatibility of existing parameters.
-        memory=None,
     ):
         # Provider setup
         if isinstance(provider, str):
@@ -111,47 +75,27 @@ class Agent:
             self.provider = provider
             self.model_name = getattr(provider, "model_name", "Custom Provider")
 
-        self.debug = debug
-
-        # Make debug logging actually visible: the framework emits many
-        # logger.debug(...) traces (gateway requests, tool calls, retries,
-        # orchestration decisions) but Python's logging is unconfigured by
-        # default, so debug=True appeared to do nothing.
-        if debug:
-            from logicore.logging_setup import setup_debug_logging
-            setup_debug_logging()
+        self.debug = False
 
         # Gateway (wrapped with ResilientGateway for retries, health tracking & failover)
         self.gateway: ProviderGateway = get_resilient_gateway(self.provider)
-        
-        # Propagate reasoning level to gateway so providers that support it
-        # (e.g. Ollama with `think` parameter) actually generate thinking tokens.
-        _provider_name = getattr(self.provider, "provider_name", "").lower()
-        if _provider_name == "ollama":
-            _think_enabled = reasoning_level not in ("off", "none", "disabled")
-            setattr(self.gateway, "think", _think_enabled)
-        
-        try:
-            setattr(self.provider, "debug", self.debug)
-        except Exception as e:
-            logger.debug(f"Could not set debug attribute on provider: {e}")
 
-        # System prompt
-        self._custom_instructions = custom_instructions or ""
-        self._extra_skill_roots: List[str] = list(skill_roots) if skill_roots else []
+        # Prompt & core defaults
+        self._custom_instructions = ""
+        self._extra_skill_roots: List[str] = []
+        self.role = "general"
         self.default_system_message = system_prompt or get_system_prompt(
             self.model_name,
-            role,
-            workspace_root=workspace_root,
+            self.role,
+            workspace_root=None,
             custom_instructions=self._custom_instructions,
         )
         self._custom_system_message = system_prompt
         self.max_iterations = max_iterations
-        self.role = role
-        
-        # Telemetry
-        self.telemetry_enabled = telemetry
-        self.telemetry_tracker = TelemetryTracker(enabled=telemetry)
+
+        # Telemetry (off by default — enable via configure_telemetry())
+        self.telemetry_enabled = False
+        self.telemetry_tracker = TelemetryTracker(enabled=False)
 
         # Canonical token counters (always initialized — DB persistence needs them)
         self.session_input_tokens = 0
@@ -168,27 +112,13 @@ class Agent:
         self._session_usage: Dict[str, Dict[str, Any]] = {}
         self._persisted_file_hashes: Dict[str, Dict[str, str]] = {}
 
-        # Storage (optional session persistence — accepts StorageManager,
-        # DatabaseBackend, or MediaBackend; zero hidden writes when omitted)
+        # Optional attachments (opt-in via .use(storage_or_plugin) or .attach_storage())
         self._storage = None
-        if storage is not None:
-            self.attach_storage(storage)
-
-        # Persistent memory v2 plugin state (opt-in via memory= or .use()).
-        # Attaching is deferred to the end of __init__ (needs tool_executor,
-        # orchestrator and the fully-built system prompt to exist first).
         self._memory = None
         self._persistent_memory_index: Optional[str] = None
         self._plugins: List[Any] = []
 
-        # Model profile (Plan 01): resolve the active model's context window,
-        # tier and masking/compression ratios instead of assuming 128k.
-        # Providers resolve their own profile at construction (modular: the
-        # LLM connection can carry its config standalone). The Agent then:
-        #   1. reuses the provider's profile when no agent-level override,
-        #   2. resolves a fresh one from agent model_config (and pushes it
-        #      back onto the provider so both stay in sync),
-        #   3. falls back to auto-resolution for providers without profiles.
+        # Model profile (Plan 01): resolve active model context window & tier
         from logicore.runtime.model_profile import ModelProfile
         self.model_config = model_config
         _provider_profile = getattr(self.provider, "model_profile", None)
@@ -213,9 +143,6 @@ class Agent:
         _rt_config = RuntimeConfig.from_settings()
         self.runtime_config = _rt_config
         _rt_config.apply_model_profile(self.model_profile)
-        # Env overrides win over profile-derived defaults, so operators can
-        # still force a value without editing model_config.
-        import os as _os
         _env_overrides = {
             "LOGICORE_PROTECTION_TOKENS": ("context.protection_threshold_tokens", int),
             "LOGICORE_MIN_PRUNABLE_TOKENS": ("context.min_prunable_tokens", int),
@@ -225,7 +152,7 @@ class Agent:
             "LOGICORE_RESERVED_RESPONSE_CAP": ("context.reserved_response_cap", int),
         }
         for env_name, (attr_path, cast) in _env_overrides.items():
-            raw = _os.environ.get(env_name)
+            raw = os.environ.get(env_name)
             if raw is None:
                 continue
             try:
@@ -239,52 +166,276 @@ class Agent:
             setattr(obj, parts[-1], val)
 
         from logicore.runtime.context.compat import ContextEngineAdapter
-        self.context_engine = ContextEngineAdapter(
-            agent=self,
-            mode=context_mode or "experiment",
-        )
+        self.context_mode = "experiment"
+        self.context_policy = None
+        self.context_profile = None
+        self.save_transcripts = False
+        self.context_engine = ContextEngineAdapter(agent=self, mode=self.context_mode)
 
-        # Context v2 (S2): build and store the resolved policy without changing
-        # the legacy context behavior.  The active mode is ``off`` during S0/S1,
-        # and is switched later through ``update_context_policy``/S3+.
-        from logicore.runtime.context.policy import ContextV2Policy
-        from logicore.runtime.context.policy_loader import PolicyLoader
-        from logicore.runtime.context.policy_resolver import PolicyResolver
-
-        self.context_policy = context_policy
-        self.context_profile = context_profile
-        self.context_services = context_services
-        self.context_mode = context_mode or "experiment"
-        self.save_transcripts = save_transcripts
-        self.vision_mode = str(vision or "auto").strip().lower()
-        self.vision_model = vision_model
+        # Vision defaults (configure via configure_vision())
+        self.vision_mode = "auto"
+        self.vision_model = None
         self._vision_gateway: Optional[ProviderGateway] = None
         self._vision_gateway_built_for: Optional[Any] = None
         self._init_api_key = api_key
         self._init_endpoint = endpoint
-        _v2_policy = ContextV2Policy() if context_policy is None else PolicyLoader.from_mapping(context_policy)
+
+        self.configure_context()
+
+        # Reasoning defaults (configure via configure_reasoning())
+        self._reasoning_level = "medium"
+        self._reasoning_controller = None
+        self.configure_reasoning("medium")
+
+        # Task Management (lazy directories — zero disk writes on init)
+        from logicore.tasks import ActivityTracker, SessionProgressWriter
+        from logicore.config import settings
+        self._task_base_dir = str(settings.paths.tasks_dir)
+        self._active_session_id = contextvars.ContextVar(f"logicore_session_{id(self)}", default=None)
+        self._task_managers = {}
+        self._task_stores = {}
+        self._task_tool_contexts = {}
+        self._execution_logs = {}
+        self._session_orchestrators = {}
+        self._default_task_store = None
+        self._default_task_manager = None
+        self._default_task_tool_context = None
+        self._activity_tracker = ActivityTracker()
+        self._agent_id = f"agent-{id(self)}"
+        self._session_progress_writers: Dict[str, SessionProgressWriter] = {}
+
+        # Plan Mode (opt-in via configure_planning())
+        self._plan_mode_enabled = False
+        self._planner = None
+
+        # Tool Management (workspace_root is scoped per-Agent via ToolContext)
+        self.internal_tools = []
+        self.disabled_tools = set()
+        self.workspace_root = None
+
+        # Composable components (override via Agent.from_components())
+        self.tool_executor = ToolExecutor(
+            debug=False,
+            approval_timeout=120.0,
+            allow_tools=None,
+            workspace_root=None,
+        )
+        self.input_enricher = InputEnricher(
+            workspace_root=None,
+            debug=False,
+            vision_available=lambda: self._is_vision_enabled(),
+        )
+        self._chat_orchestrator = ChatOrchestrator(agent=self, debug=False)
+
+        # Skills Management (opt-in via configure_skills())
+        self.skills: List[Skill] = []
+        self._skill_tools_registered: set = set()
+
+        # Session Management
+        self.sessions: Dict[str, AgentSession] = {}
+        self._session_locks: Dict[str, "asyncio.Lock"] = {}
+
+        # Execution Tracking
+        self.execution_log: List[str] = []
+
+        # Tool support flag (no hidden tools loaded on bare Agent())
+        self.supports_tools = False
+        self.tools_disabled_reason = None
+
+        # Callbacks
+        self.callbacks = {
+            "on_tool_start": None,
+            "on_tool_end": None,
+            "on_tool_approval": None,
+            "on_final_message": None,
+        }
+
+        # Tool Approval Control
+        self.auto_approve_all = False
+
+    # === Modular Configuration & Factory API ===
+
+    @classmethod
+    def from_components(
+        cls,
+        provider: Union[LLMProvider, str] = "ollama",
+        model: Optional[str] = None,
+        api_key: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        max_iterations: int = 40,
+        model_config: Optional[Dict[str, Any]] = None,
+        *,
+        tool_executor: Optional[ToolExecutor] = None,
+        chat_orchestrator: Optional[ChatOrchestrator] = None,
+        input_enricher: Optional[InputEnricher] = None,
+    ) -> "Agent":
+        """Create an Agent with custom internal component overrides."""
+        agent = cls(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            endpoint=endpoint,
+            system_prompt=system_prompt,
+            max_iterations=max_iterations,
+            model_config=model_config,
+        )
+        if tool_executor is not None:
+            if agent.workspace_root and not getattr(tool_executor, "workspace_root", None):
+                tool_executor.workspace_root = agent.workspace_root
+            agent.tool_executor = tool_executor
+        if input_enricher is not None:
+            agent.input_enricher = input_enricher
+        if chat_orchestrator is not None:
+            agent._chat_orchestrator = chat_orchestrator
+        return agent
+
+    def configure_telemetry(self, *, telemetry: bool = False, debug: bool = False) -> "Agent":
+        """Configure telemetry tracking and optional debug logging (returns ``self``)."""
+        self.debug = bool(debug)
+        if self.debug:
+            from logicore.logging_setup import setup_debug_logging
+            setup_debug_logging()
+        try:
+            setattr(self.provider, "debug", self.debug)
+        except Exception as e:
+            logger.debug(f"Could not set debug attribute on provider: {e}")
+        self.telemetry_enabled = bool(telemetry)
+        self.telemetry_tracker = TelemetryTracker(enabled=self.telemetry_enabled)
+        if getattr(self, "tool_executor", None) is not None:
+            self.tool_executor.debug = self.debug
+        if getattr(self, "input_enricher", None) is not None:
+            self.input_enricher.debug = self.debug
+        if getattr(self, "_chat_orchestrator", None) is not None:
+            self._chat_orchestrator.debug = self.debug
+        return self
+
+    def configure_prompt(
+        self,
+        *,
+        role: Optional[str] = None,
+        custom_instructions: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+    ) -> "Agent":
+        """Configure role, custom instructions, or explicit system prompt (returns ``self``)."""
+        if role is not None:
+            self.role = role
+        if custom_instructions is not None:
+            self._custom_instructions = custom_instructions
+        if system_prompt is not None:
+            self._custom_system_message = system_prompt
+            self.default_system_message = system_prompt
+        else:
+            self.default_system_message = get_system_prompt(
+                self.model_name,
+                self.role,
+                workspace_root=self.workspace_root,
+                custom_instructions=self._custom_instructions,
+            )
+        return self
+
+    def configure_permissions(
+        self,
+        *,
+        approval_timeout: Optional[float] = 120.0,
+        allow_tools: Optional[set] = None,
+        workspace_root: Optional[str] = None,
+    ) -> "Agent":
+        """Configure workspace confinement, approval timeout, and pre-approved tools (returns ``self``)."""
+        if workspace_root is not None:
+            self.workspace_root = os.path.realpath(workspace_root) if workspace_root else None
+            if getattr(self, "input_enricher", None) is not None:
+                self.input_enricher.workspace_root = workspace_root
+            if getattr(self, "tool_executor", None) is not None:
+                self.tool_executor.workspace_root = self.workspace_root
+            if not self._custom_system_message:
+                self.default_system_message = get_system_prompt(
+                    self.model_name,
+                    self.role,
+                    workspace_root=self.workspace_root,
+                    custom_instructions=self._custom_instructions,
+                )
+        if approval_timeout is None:
+            _env_timeout = os.environ.get("LOGICORE_APPROVAL_TIMEOUT")
+            if _env_timeout is not None:
+                try:
+                    approval_timeout = float(_env_timeout)
+                except (ValueError, TypeError):
+                    approval_timeout = 120.0
+        if getattr(self, "tool_executor", None) is not None:
+            if approval_timeout is not None:
+                self.tool_executor.approval_timeout = approval_timeout
+            if allow_tools is not None:
+                self.set_allow_tools(allow_tools)
+        return self
+
+    def configure_context(
+        self,
+        *,
+        context_policy: Optional[Dict[str, Any]] = None,
+        context_profile: Optional[str] = None,
+        context_mode: Optional[str] = None,
+        save_transcripts: Optional[bool] = None,
+        agent_id: Optional[str] = None,
+    ) -> "Agent":
+        """Configure context policy, profile, mode, transcript saving, and agent ID (returns ``self``)."""
+        from logicore.runtime.context.policy import ContextV2Policy
+        from logicore.runtime.context.policy_loader import PolicyLoader
+        from logicore.runtime.context.policy_resolver import PolicyResolver
+
+        if agent_id is not None:
+            self._agent_id = agent_id
+        if context_policy is not None:
+            self.context_policy = context_policy
+        if context_profile is not None:
+            self.context_profile = context_profile
+        if context_mode is not None:
+            self.context_mode = context_mode
+        if save_transcripts is not None:
+            self.save_transcripts = bool(save_transcripts)
+
+        _v2_policy = ContextV2Policy() if self.context_policy is None else PolicyLoader.from_mapping(self.context_policy)
         self.context_resolved_policy = PolicyResolver().resolve(
-            session={"context_profile": context_profile} if context_profile else None,
+            session={"context_profile": self.context_profile} if self.context_profile else None,
             provider=self.provider,
             model=self.model_name,
-            model_config=model_config,
+            model_config=self.model_config,
             policy=_v2_policy,
         )
         self._context_diagnostics = self._build_context_diagnostics(_v2_policy)
-
-        # keep the new-engine bridge in sync with the effective policy/mode
         try:
             self.context_engine.mode = self.context_mode
             self.context_engine.policy = _v2_policy
-        except Exception:
-            pass
-
+        except Exception as exc:
+            logger.debug(f"[Agent] Could not sync context_engine policy/mode: {exc}")
         self._context_diagnostics_lock = False
+        return self
 
-        # Reasoning level
+    def configure_vision(
+        self,
+        *,
+        vision: str = "auto",
+        vision_model: Optional[Union[LLMProvider, str]] = None,
+    ) -> "Agent":
+        """Configure vision routing mode and optional dedicated vision model (returns ``self``)."""
+        self.vision_mode = str(vision or "auto").strip().lower()
+        self.vision_model = vision_model
+        self._vision_gateway = None
+        self._vision_gateway_built_for = None
+        return self
 
+    def configure_reasoning(self, reasoning_level: str = "medium") -> "Agent":
+        """Configure reasoning level and propagate to gateways supporting ``think`` (returns ``self``)."""
         self._reasoning_level = reasoning_level
-        self._reasoning_controller = None
+        if getattr(self, "gateway", None) is not None and (
+            hasattr(self.gateway, "think")
+            or getattr(self.provider, "provider_name", "").lower() == "ollama"
+        ):
+            _think_enabled = reasoning_level not in ("off", "none", "disabled")
+            try:
+                setattr(self.gateway, "think", _think_enabled)
+            except Exception as exc:
+                logger.debug(f"[Agent] Could not set think on gateway: {exc}")
         try:
             from logicore.runtime.reasoning import ReasoningLevel, ReasoningConfig, ReasoningController
             level_map = {
@@ -297,100 +448,74 @@ class Agent:
             config = ReasoningConfig(level=level_map.get(reasoning_level, ReasoningLevel.MEDIUM))
             self._reasoning_controller = ReasoningController(config)
         except ImportError:
-            pass
-        
-        # Task Management
-        from logicore.tasks import TaskManager, TaskStore, ActivityTracker, SessionProgressWriter, set_task_manager
-        from logicore.config import settings
-        # Task/session/plan history lives under the config-controlled root,
-        # never the cwd. workspace_root (if any) stays for project-scoped use.
-        self._task_base_dir = str(settings.paths.tasks_dir)
-        self._active_session_id = contextvars.ContextVar(f"logicore_session_{id(self)}", default=None)
-        self._task_managers = {}
-        self._task_stores = {}
-        self._task_tool_contexts = {}
-        self._execution_logs = {}
-        self._session_orchestrators = {}
-        self._task_store = None
-        self._task_manager = None
-        self._task_tool_context = None  # Context for dependency injection
-        self._activity_tracker = ActivityTracker()
-        self._agent_id = agent_id or f"agent-{id(self)}"
-        self._session_progress_writers: Dict[str, SessionProgressWriter] = {}
-        
-        # Plan Mode
-        self._plan_mode_enabled = plan_mode
-        self._planner = None
-        if plan_mode:
+            logger.debug("Ignored exception in logicore/agent/base.py:%d", 451, exc_info=True)
+        return self
+
+    def configure_planning(self, *, plan_mode: bool = False, load_plan_tools: bool = False) -> "Agent":
+        """Configure optional plan mode and planning tools (returns ``self``)."""
+        self._plan_mode_enabled = bool(plan_mode)
+        if self._plan_mode_enabled and self._planner is None:
             try:
                 from logicore.runtime.planner import PlanService
                 self._planner = PlanService(project_dir=None)
             except ImportError:
-                pass
+                logger.debug("Ignored exception in logicore/agent/base.py:%d", 462, exc_info=True)
+        if load_plan_tools:
+            self._load_plan_tools_only()
+            self._rebuild_system_prompt_with_tools()
+        return self
 
-        # Tool Management (workspace_root is scoped per-Agent via ToolContext —
-        # never mutate the module-global _workspace_root across concurrent agents).
-        self.internal_tools = []
-        self.disabled_tools = set()
-        self.workspace_root = os.path.realpath(workspace_root) if workspace_root else None
-        
-        # Composable components
-        # Fall back to env var so child subprocesses (e.g. bash tool running a
-        # script that creates its own Agent) inherit the parent's timeout.
-        if approval_timeout is None:
-            _env_timeout = os.environ.get("LOGICORE_APPROVAL_TIMEOUT")
-            if _env_timeout is not None:
-                try:
-                    approval_timeout = float(_env_timeout)
-                except (ValueError, TypeError):
-                    pass
-        self.tool_executor = tool_executor or ToolExecutor(
-            debug=debug,
-            approval_timeout=approval_timeout,
-            allow_tools=allow_tools,
-            workspace_root=self.workspace_root,
-        )
-        if tool_executor is not None and self.workspace_root and not getattr(tool_executor, "workspace_root", None):
-            tool_executor.workspace_root = self.workspace_root
-        self.input_enricher = input_enricher or InputEnricher(
-            workspace_root=workspace_root,
-            debug=debug,
-            vision_available=lambda: self._is_vision_enabled(),
-        )
-        self._chat_orchestrator = chat_orchestrator or ChatOrchestrator(agent=self, debug=debug)
-        
-        # Skills Management
-        self.skills: List[Skill] = []
-        self._skill_tools_registered: set = set()  # Track which skills have tools registered
-        
-        # Session Management
-        self.sessions: Dict[str, AgentSession] = {}
-        self._session_locks: Dict[str, "asyncio.Lock"] = {}
-        
-        # Execution Tracking
-        self.execution_log: List[str] = []
-        
-        # Tool support flag
-        self.supports_tools = False
-        self.tools_disabled_reason = None
-        
-        # Handle tools parameter (check explicit tool_preset before empty/None defaults)
-        if tool_preset and tool_preset in TOOL_PRESETS and tools is None:
+    def configure_skills(
+        self,
+        skills: Optional[list] = None,
+        *,
+        skill_roots: Optional[List[str]] = None,
+    ) -> "Agent":
+        """Configure extra skill roots and load explicit skills (returns ``self``)."""
+        if skill_roots is not None:
+            self._extra_skill_roots = list(skill_roots)
+        if skills:
+            self.load_skills(skills)
+        return self
+
+    def configure_tools(
+        self,
+        tools: Optional[list] = None,
+        *,
+        tool_preset: Optional[str] = None,
+        load_plan_tools: bool = False,
+        workspace_root: Optional[str] = None,
+        skills: Optional[list] = None,
+        include_always_on: bool = False,
+        replace: bool = True,
+    ) -> "Agent":
+        """Configure tools or a preset explicitly (returns ``self``).
+
+        When ``tools=[]`` and no ``tool_preset`` is set, zero hidden
+        ``ALWAYS_ON_TOOLS`` are injected unless ``include_always_on=True``.
+        By default ``replace=True`` replaces previously loaded tool schemas so
+        variants can cleanly override their default preset via chaining.
+        """
+        if workspace_root is not None:
+            self.configure_permissions(workspace_root=workspace_root)
+        if replace:
+            self.internal_tools = []
+            self.supports_tools = False
+
+        if tool_preset and tool_preset in TOOL_PRESETS and (tools is None or tools == []):
             self.load_tools_preset(tool_preset)
         elif tools is None:
-            # PATH A: Lazy user — load ALL internal tools + skill metadata
             self.load_default_tools()
         elif tools == []:
-            if tool_preset and tool_preset in TOOL_PRESETS:
-                self.load_tools_preset(tool_preset)
-            else:
-                # PATH B empty: structural only, respect load_plan_tools flag
+            if include_always_on or load_plan_tools or (skills is not None and skills != []):
                 self._load_structural_tools(
                     load_planning=load_plan_tools,
-                    load_skills=(skills is not None and skills != [])
+                    load_skills=(skills is not None and skills != []),
+                    include_always_on=include_always_on,
                 )
+            else:
+                self._rebuild_system_prompt_with_tools()
         elif isinstance(tools, list):
-            # PATH B explicit: resolve toolset names, load ONLY specified tools
             resolved = self._resolve_tools(tools)
             for item in resolved:
                 if callable(item):
@@ -404,34 +529,17 @@ class Agent:
                     self._register_tool_by_name(item)
             if len(self.internal_tools) > 0:
                 self.supports_tools = True
-            # Optionally add plan tools for complex reasoning
             if load_plan_tools:
                 self._load_plan_tools_only()
-            # NO auto-skill loading — user passes skills=[...] explicitly
             self._rebuild_system_prompt_with_tools()
         elif tool_preset and tool_preset in TOOL_PRESETS:
             self.load_tools_preset(tool_preset)
         else:
             self.load_default_tools()
-        
+
         if skills:
             self.load_skills(skills)
-        
-        # Callbacks
-        self.callbacks = {
-            "on_tool_start": None,
-            "on_tool_end": None,
-            "on_tool_approval": None,
-            "on_final_message": None,
-        }
-        
-        # Tool Approval Control
-        self.auto_approve_all = False
-
-        # Persistent memory plugin (opt-in): attach last, after tools, the
-        # orchestrator (hook system) and the system prompt all exist.
-        if memory is not None:
-            self.use(memory)
+        return self
 
     # === Properties ===
     
@@ -479,50 +587,27 @@ class Agent:
             "cost_source": self.session_cost_source,
         }
 
-    # === Storage Persistence ===
+    # === Storage & Plugin Attachment (Unified .use() / .unuse()) ===
 
     def attach_storage(self, storage: Any) -> Any:
-        """Attach a modular ``StorageManager``, ``DatabaseBackend``, or ``MediaBackend``.
-
-        Ensures the backend is initialized and returns the active ``StorageManager``.
-        """
-        from logicore.storage import StorageManager, DatabaseBackend, MediaBackend
-
-        if isinstance(storage, StorageManager):
-            manager = storage
-        elif isinstance(storage, DatabaseBackend):
-            manager = StorageManager.from_backends(db=storage)
-        elif isinstance(storage, MediaBackend):
-            if isinstance(self._storage, StorageManager):
-                self._storage._media = storage
-                storage.initialize()
-                return self._storage
-            manager = StorageManager.from_backends(media=storage)
-        else:
-            # Allow duck-typed storage managers in tests/custom integrations
-            manager = storage
-
-        if hasattr(manager, "initialized") and not manager.initialized and hasattr(manager, "initialize"):
-            manager.initialize()
-        self._storage = manager
-        return manager
+        """Attach a modular ``StorageManager``, ``DatabaseBackend``, or ``MediaBackend`` symmetrically."""
+        return _storage_bridge.attach_storage(self, storage)
 
     def detach_storage(self) -> Any:
         """Detach and return the currently attached storage manager without closing it."""
-        prev = self._storage
-        self._storage = None
-        return prev
+        return _storage_bridge.detach_storage(self)
 
-    # === Generic plugins (Persistent Memory v2) ===
+    def use(self, plugin: Any) -> "Agent":
+        """Unified fluent attachment API for plugins AND storage backends (returns ``self``).
 
-    def use(self, plugin: Any) -> Any:
-        """Attach a plugin (e.g. ``PersistentMemory``) and return ``self`` (fluent).
-
-        Mirrors ``attach_storage``: the plugin's ``attach_to(agent)`` owns
-        registration of its tools/hooks. Attaching mid-session is allowed:
-        a plugin that injects a static prompt section performs one prompt
-        rebuild (one-time prefix update), frozen thereafter.
+        Accepts ``StorageManager``, ``DatabaseBackend``, ``MediaBackend``, or any
+        :class:`AgentPlugin` exposing ``attach_to(agent)`` (e.g. ``PersistentMemory``).
         """
+        from logicore.storage import DatabaseBackend, MediaBackend, StorageManager
+
+        if isinstance(plugin, (StorageManager, DatabaseBackend, MediaBackend)):
+            self.attach_storage(plugin)
+            return self
         attach = getattr(plugin, "attach_to", None)
         if not callable(attach):
             raise TypeError(f"plugin {plugin!r} does not provide attach_to(agent)")
@@ -533,8 +618,13 @@ class Agent:
             self._memory = plugin
         return self
 
-    def unuse(self, plugin: Any) -> Any:
-        """Detach a plugin previously attached with :meth:`use` (returns ``self``)."""
+    def unuse(self, plugin: Any) -> "Agent":
+        """Detach a plugin or storage backend tier previously attached with :meth:`use`."""
+        from logicore.storage import DatabaseBackend, MediaBackend, StorageManager
+
+        if isinstance(plugin, (StorageManager, DatabaseBackend, MediaBackend)):
+            _storage_bridge.unuse_storage(self, plugin)
+            return self
         detach = getattr(plugin, "detach_from", None)
         if callable(detach):
             detach(self)
@@ -545,69 +635,8 @@ class Agent:
         return self
 
     def _persist_session(self, session_id: str, response: str = "") -> None:
-        """Persist session and authoritative per-session telemetry (best-effort)."""
-        if not self._storage or not self._storage.initialized:
-            return
-        try:
-            session_obj = self.sessions.get(session_id)
-            if not session_obj:
-                return
-            provider_name = getattr(self.provider, "provider_name", "") or (
-                self.provider.__class__.__name__ if hasattr(self, "provider") else ""
-            )
-
-            # Persist only new/changed VFS files when a media backend is attached
-            file_refs = []
-            existing_meta = session_obj.metadata or {}
-            prev_refs = {
-                r.get("name"): r for r in (existing_meta.get("_vfs_files") or []) if isinstance(r, dict)
-            }
-            if session_obj.files and getattr(self._storage, "has_media", True):
-                from logicore.storage.utils import sha256_bytes
-
-                hash_map = self._persisted_file_hashes.setdefault(session_id, {})
-                for fname, content in session_obj.files.items():
-                    file_id = self._safe_file_id(fname)
-                    data = content.encode("utf-8") if isinstance(content, str) else content
-                    digest = sha256_bytes(data)
-                    if hash_map.get(fname) == digest and fname in prev_refs:
-                        file_refs.append(prev_refs[fname])
-                        continue
-                    mime = self._guess_mime(fname)
-                    info = self._storage.save_attachment(session_id, file_id, data, mime)
-                    hash_map[fname] = digest
-                    file_refs.append({"name": fname, "path": info.path, "mime": info.mime, "sha256": info.sha256})
-
-            meta = dict(existing_meta)
-            if file_refs:
-                meta["_vfs_files"] = file_refs
-                session_obj.metadata["_vfs_files"] = file_refs
-
-            if getattr(self._storage, "has_db", True):
-                self._storage.save_session(
-                    session_id,
-                    session_obj.messages,
-                    provider=provider_name,
-                    model=getattr(self, "model_name", ""),
-                    metadata=meta if meta else None,
-                )
-                su = self._session_usage.get(session_id)
-                if su is not None:
-                    upsert = getattr(self._storage, "upsert_telemetry", None) or self._storage.save_telemetry
-                    upsert(
-                        session_id,
-                        input_tokens=int(su.get("input_tokens", 0)),
-                        output_tokens=int(su.get("output_tokens", 0)),
-                        cache_read_tokens=int(su.get("cache_read_tokens", 0)),
-                        cache_write_tokens=int(su.get("cache_write_tokens", 0)),
-                        reasoning_tokens=int(su.get("reasoning_tokens", 0)),
-                        tool_calls=int(su.get("tool_calls", 0)),
-                        api_calls=int(su.get("api_calls", 0)),
-                        estimated_cost_usd=float(su.get("estimated_cost_usd", 0.0)),
-                        cost_status=str(su.get("cost_status", "unknown")),
-                    )
-        except Exception as e:
-            logger.warning(f"[Agent] Storage persistence failed for session={session_id}: {e}")
+        """Persist session messages, VFS files, telemetry, and execution logs (best-effort)."""
+        _storage_bridge.persist_session(self, session_id, response)
 
     # === Reasoning Level API ===
     
@@ -657,9 +686,9 @@ class Agent:
                 try:
                     return bool(checker(sid))
                 except TypeError:
-                    pass
+                    logger.debug("Ignored exception in logicore/agent/base.py:%d", 689, exc_info=True)
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/agent/base.py:%d", 691, exc_info=True)
         if self.vision_mode == "off":
             return False
         if self.vision_mode == "on" or self.vision_model:
@@ -785,452 +814,76 @@ class Agent:
         self._verify_prompt_tools(self.internal_tools, self.default_system_message)
 
     def _verify_prompt_tools(self, tool_schemas: list, prompt_text: str) -> list:
-        """Verify prompt-documented tools are actually executable.
+        return _tool_reg.verify_prompt_tools(self, tool_schemas, prompt_text)
 
-        The prompt is built from two sources that can drift from the executor:
-        the ``internal_tools`` schemas (the "Available Tools" section) and the
-        hardcoded few-shot examples (e.g. ``write_file(...)``). We reconcile
-        both against the live executor registry.
+    # === Skill Management (delegated to skill_manager) ===
 
-        Severity is split so production stays quiet:
-        - Schema-level phantoms (a tool we tell the model is "available" but
-          cannot execute) are authoritative wiring bugs -> always warned.
-        - Example/prose-referenced names (incl. Agent API methods documented as
-          if they were tools) are documentation drift -> debug-only.
-
-        Args:
-            tool_schemas: Tool schemas that were just fed into prompt construction.
-            prompt_text: The fully assembled system prompt (examples included).
-
-        Returns:
-            Sorted list of phantom tool names found (empty if none).
-        """
-        executable = set(self.tool_executor.get_registered_tool_names())
-
-        # 1. Every schema documented in the prompt must be executable.
-        schema_phantoms: set = set()
-        for t in (tool_schemas or []):
-            name = t.get("function", {}).get("name") if isinstance(t, dict) else None
-            if name and name not in executable:
-                schema_phantoms.add(name)
-
-        # 2. Scan few-shot examples / prose for ``name(`` call references.
-        import re
-        call_refs = set(re.findall(r"`([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", prompt_text or ""))
-        ref_phantoms = {n for n in call_refs if n not in executable}
-
-        if schema_phantoms:
-            logger.warning(
-                "[Agent] System prompt lists tools with no registered executor "
-                "(phantom tools): %s", sorted(schema_phantoms)
-            )
-        if ref_phantoms:
-            logger.debug(
-                "[Agent] Prompt references tool-like names with no executor "
-                "(review for drift): %s", sorted(ref_phantoms)
-            )
-
-        return sorted(schema_phantoms | ref_phantoms)
-
-    # === Skill Management ===
-    
     def _get_skill_roots(self) -> List[str]:
-        """Return ordered, deduplicated skill roots (workspace, custom, home, defaults)."""
-        from logicore.skills.installer import discover_skill_roots
-        return discover_skill_roots(
-            workspace_root=getattr(self, "workspace_root", None),
-            extra_roots=getattr(self, "_extra_skill_roots", None),
-            include_defaults=True,
-            include_user_home=True,
-        )
+        return _skill_mgr.get_skill_roots(self)
 
     def _build_skills_prompt_section(self) -> str:
-        """Build a generic, prompt-injection-safe skills index for the system prompt.
-
-        Emits JSON-quoted untrusted metadata (``id``, ``name``, ``description``) across
-        all loaded/discovered skill roots without hardcoding domain-specific wording.
-        """
-        from logicore.skills.installer import format_skills_prompt_lines
-
-        records: List[Dict[str, str]] = []
-        seen_ids: set[str] = set()
-        for skill in (self.skills or []):
-            if not getattr(skill, "is_enabled", True):
-                continue
-            sid = getattr(skill, "name", "") or ""
-            if not sid or sid in seen_ids:
-                continue
-            seen_ids.add(sid)
-            records.append({
-                "id": sid,
-                "name": getattr(getattr(skill, "metadata", None), "name", sid) or sid,
-                "description": getattr(skill, "description", "") or "",
-            })
-
-        if not records:
-            return ""
-        body = format_skills_prompt_lines(records)
-        return f"\n\n## Skills\n{body}\n"
+        return _skill_mgr.build_skills_prompt_section(self)
 
     def _load_default_skills(self):
-        """Load skill metadata across registered roots. Tools are registered on-demand via load_skill."""
-        if not hasattr(self, '_skill_index_entries'):
-            self._skill_index_entries = {}
-        for root_dir in self._get_skill_roots():
-            if not os.path.isdir(root_dir):
-                continue
-            index_entries, direct_skills = SkillLoader.discover_with_index(root_dir)
-            for skill in direct_skills:
-                self._skill_index_entries.setdefault(skill.name, (root_dir, None))
-                self._register_skill_metadata(skill)
-            for entry in index_entries:
-                self._skill_index_entries.setdefault(entry.name, (root_dir, entry))
-                skill = SkillLoader.load_skill_by_index(root_dir, entry.name)
-                if skill:
-                    self._register_skill_metadata(skill)
-
-    def _resolve_tools(self, tools: list) -> list:
-        """Expand toolset category names (e.g. ``"filesystem"``) to individual
-        tool names.  Strings that are not recognised as category names are
-        passed through as-is (they may be individual tool names or custom
-        tool identifiers).  Callables and dicts are also passed through.
-        """
-        from logicore.tools.registry import TOOL_CATEGORIES
-
-        resolved = []
-        for item in tools:
-            if isinstance(item, str) and item in TOOL_CATEGORIES:
-                resolved.extend(TOOL_CATEGORIES[item])
-            else:
-                resolved.append(item)
-        return resolved
-
-    def _register_tool_by_name(self, tool_name: str):
-        """Register a single built-in tool by its name from the global registry."""
-        from logicore.tools.registry import ToolRegistry
-        temp = ToolRegistry(enabled_tools=[tool_name])
-        if temp.schemas:
-            self.internal_tools.extend(temp.schemas)
-            tool = temp.get_tool(tool_name)
-            if tool:
-                self.tool_executor.register_custom_tool(
-                    tool_name,
-                    tool.run,
-                    description=getattr(tool, "description", ""),
-                    schema=getattr(tool, "schema", None),
-                )
-
-    def _load_plan_tools_only(self):
-        """Load plan + task tools without skills or other internals."""
-        from logicore.tasks import get_task_tools, get_task_tools_with_context
-        from logicore.tools.registry import TOOL_CATEGORIES, ToolRegistry
-
-        self._ensure_task_manager()
-        tools = (get_task_tools_with_context(self._task_tool_context)
-                 if self._task_tool_context else get_task_tools())
-        for tool in tools:
-            self.tool_executor.register_custom_tool(tool.name, tool.run)
-
-        plan_names = TOOL_CATEGORIES["task"] + TOOL_CATEGORIES["plan"]
-        # Avoid duplicating schemas already loaded (e.g. from a custom tool list)
-        existing_names = {
-            t.get("function", {}).get("name") for t in self.internal_tools
-            if isinstance(t, dict)
-        }
-        temp = ToolRegistry(enabled_tools=[n for n in plan_names if n not in existing_names])
-        self.internal_tools.extend(temp.schemas)
-        if not self.supports_tools:
-            self.supports_tools = True
-        self._rebuild_system_prompt_with_tools()
-
-    def _load_structural_tools(self, load_planning=False, load_skills=False):
-        """Load the minimum tool set when ``tools=[]``.
-
-        ``ALWAYS_ON_TOOLS`` (task management, planning, ``load_skill``) are
-        registered unconditionally. The registry contract says these must be
-        available "regardless of ``tools=[]``", and they matter for correctness:
-        without them ``supports_tools`` stays False, so **no tools array is ever
-        sent to the provider**. The model — which still sees tool instructions
-        in the system prompt — then writes its tool call into the answer text
-        instead of emitting a native one, the orchestrator sees no tool calls
-        and returns that text as the final answer. Result: the run stops right
-        where the model tried to act and the user is prompted for the next
-        turn, identically for every provider.
-
-        When *load_planning* is True, the full task management + plan tool set
-        is loaded.  When *load_skills* is True, skill metadata (index entries)
-        and workspace skills are also registered so the agent can discover and
-        load skills on demand.
-        """
-        from logicore.tasks import get_task_tools, get_task_tools_with_context
-        from logicore.tools.registry import ToolRegistry
-
-        # Task/plan executors first — their schemas come in below. The agent
-        # always needs to be able to decompose and track multi-step work.
-        self._ensure_task_manager()
-        task_tools = (get_task_tools_with_context(self._task_tool_context)
-                      if self._task_tool_context else get_task_tools())
-        for tool in task_tools:
-            self.tool_executor.register_custom_tool(tool.name, tool.run)
-
-        if load_planning:
-            # Plan + task schemas + prompt rebuild.
-            self._load_plan_tools_only()
-
-        # ALWAYS_ON floor: never let ``tools=[]`` drop below the minimum set
-        # (also backfills the plan path, which does not include load_skill).
-        existing = {
-            t.get("function", {}).get("name")
-            for t in self.internal_tools
-            if isinstance(t, dict)
-        }
-        missing = [n for n in ALWAYS_ON_TOOLS if n not in existing]
-        if missing:
-            temp = ToolRegistry(enabled_tools=missing)
-            self.internal_tools.extend(temp.schemas)
-            self.supports_tools = True
-
-        if load_skills:
-            self._load_default_skills()
-            self._load_workspace_skills()
-
-        self._rebuild_system_prompt_with_tools()
+        _skill_mgr.load_default_skills(self)
 
     def _load_workspace_skills(self):
-        """Auto-discover skills from workspace and home directories."""
-        import pathlib
-        search_paths = []
-        # Check workspace_root if set
-        if self.workspace_root:
-            ws = pathlib.Path(self.workspace_root)
-            for sub in (".agents/skills", "_agents/skills", ".agent/skills", "_agent/skills"):
-                search_paths.append(ws / sub)
-        # Always check user home ~/.agents/skills
-        home = pathlib.Path.home()
-        for sub in (".agents/skills", "_agents/skills"):
-            search_paths.append(home / sub)
-
-        loaded_names = {s.name for s in self.skills}
-        for skill_dir in search_paths:
-            if skill_dir.exists():
-                discovered = SkillLoader.discover(str(skill_dir))
-                for skill in discovered:
-                    if skill.name not in loaded_names:
-                        self._register_skill(skill)
-                        loaded_names.add(skill.name)
+        _skill_mgr.load_workspace_skills(self)
 
     def _load_default_skills_for_preset(self, preset: str):
-        skip_skill_presets = {"minimal", "lightweight"}
-        if preset in skip_skill_presets:
-            return
-        self._load_default_skills()
-        
+        _skill_mgr.load_default_skills_for_preset(self, preset)
+
     def load_skills(self, skills):
-        defaults_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "defaults")
-        for item in skills:
-            if isinstance(item, Skill):
-                self._register_skill(item)
-            elif isinstance(item, str):
-                if any(s.name == item for s in self.skills):
-                    continue
-                skill_path = os.path.join(defaults_dir, item)
-                skill = SkillLoader.load(skill_path)
-                if not skill and hasattr(self, '_skill_index_entries') and item in self._skill_index_entries:
-                    skill_dir, entry = self._skill_index_entries[item]
-                    skill = SkillLoader.load_skill_by_index(skill_dir, item)
-                if not skill and self.workspace_root:
-                    ws_skills = SkillLoader.discover_workspace_skills(self.workspace_root)
-                    for ws_skill in ws_skills:
-                        if ws_skill.name.lower() == item.lower():
-                            skill = ws_skill
-                            break
-                if skill:
-                    self._register_skill(skill)
-        if self.skills:
-            self._rebuild_system_prompt_with_tools()
+        _skill_mgr.load_skills(self, skills)
 
     def load_skill(self, skill: Skill):
         self._register_skill(skill)
         self._rebuild_system_prompt_with_tools()
 
     def unload_skill(self, skill_name: str) -> bool:
-        skill_to_remove = None
-        for skill in self.skills:
-            if skill.name == skill_name:
-                skill_to_remove = skill
-                break
-        if not skill_to_remove:
-            return False
-        skill_tool_names = {
-            cap.name for cap in skill_to_remove.get_registered_capabilities()
-            if cap.schema
-        }
-        self.internal_tools = [
-            t for t in self.internal_tools
-            if t.get("function", {}).get("name") not in skill_tool_names
-        ]
-        for tool_name in skill_tool_names:
-            self.tool_executor.unregister_skill_tool(tool_name)
-        self.skills.remove(skill_to_remove)
-        self._rebuild_system_prompt_with_tools()
-        return True
+        return _skill_mgr.unload_skill(self, skill_name)
 
     def enable_skill(self, skill_name: str) -> bool:
-        for skill in self.skills:
-            if skill.name == skill_name:
-                skill.enable()
-                self._rebuild_system_prompt_with_tools()
-                return True
-        return False
+        return _skill_mgr.enable_skill(self, skill_name)
 
     def disable_skill(self, skill_name: str) -> bool:
-        for skill in self.skills:
-            if skill.name == skill_name:
-                skill.disable()
-                self._rebuild_system_prompt_with_tools()
-                return True
-        return False
+        return _skill_mgr.disable_skill(self, skill_name)
 
     def load_skill_from_index(self, skill_name: str) -> bool:
-        if not hasattr(self, '_skill_index_entries') or skill_name not in self._skill_index_entries:
-            return False
-        skills_dir, entry = self._skill_index_entries[skill_name]
-        skill = SkillLoader.load_skill_by_index(skills_dir, skill_name)
-        if skill:
-            self._register_skill(skill)
-            self._rebuild_system_prompt_with_tools()
-            return True
-        return False
+        return _skill_mgr.load_skill_from_index(self, skill_name)
 
     def list_available_skills(self) -> List[Dict[str, Any]]:
-        result = []
-        for skill in self.skills:
-            result.append({
-                "name": skill.name,
-                "description": skill.description,
-                "status": "loaded",
-                "capabilities": len(skill.capabilities),
-                "examples": len(skill.examples),
-                "templates": len(skill.templates),
-                "validation_rules": len(skill.validation_rules),
-                "enabled": skill.is_enabled
-            })
-        if hasattr(self, '_skill_index_entries'):
-            loaded_names = {s.name for s in self.skills}
-            for name, (skills_dir, entry) in self._skill_index_entries.items():
-                if name not in loaded_names:
-                    result.append({
-                        "name": entry.name,
-                        "description": entry.description,
-                        "status": "indexed",
-                        "trigger": entry.trigger,
-                        "cost_tier": entry.cost_tier
-                    })
-        return result
+        return _skill_mgr.list_available_skills(self)
 
     def _register_skill(self, skill: Skill):
-        """Register a skill and its tool capabilities."""
-        if any(s.name == skill.name for s in self.skills):
-            return
-        self.skills.append(skill)
-        self._register_skill_tools(skill)
+        _skill_mgr.register_skill(self, skill)
 
     def _register_skill_metadata(self, skill: Skill):
-        """Register a skill for metadata only (no tool registration).
-
-        Used during startup to keep skill metadata available for the index
-        without bloating the system prompt with skill tool schemas.
-        Tools are registered on-demand when load_skill is called.
-        """
-        if any(s.name == skill.name for s in self.skills):
-            return
-        self.skills.append(skill)
+        _skill_mgr.register_skill_metadata(self, skill)
 
     def _register_skill_tools(self, skill: Skill):
-        """Register a skill's tool capabilities with the agent."""
-        if skill.name in self._skill_tools_registered:
-            return
-        self._skill_tools_registered.add(skill.name)
-        for cap in skill.get_registered_capabilities():
-            if cap.schema:
-                schema = dict(cap.schema)
-                func = schema.get("function", {})
-                func["x-origin"] = f"skill:{skill.name}"
-                func["x-capability-type"] = cap.cap_type.value
-                func["x-complexity"] = cap.complexity
-                if cap.alternatives:
-                    func["x-alternatives"] = cap.alternatives
+        _skill_mgr.register_skill_tools(self, skill)
 
-                tool_name = func.get("name")
-                existing_names = {
-                    t.get("function", {}).get("name") for t in self.internal_tools
-                    if isinstance(t, dict)
-                }
-                if tool_name in existing_names:
-                    logger.warning(f"Tool naming conflict: skill '{skill.name}' registers '{tool_name}' — skipping")
-                    continue
-                self.internal_tools.append(schema)
-                if cap.executor:
-                    self.tool_executor.register_skill_tool(tool_name, cap.executor)
+    # === Tool Management (delegated to tool_registrar) ===
 
-        if skill.has_capabilities():
-            self.supports_tools = True
+    def _resolve_tools(self, tools: list) -> list:
+        return _tool_reg.resolve_tools(tools)
 
-    # === Tool Management ===
-    
+    def _register_tool_by_name(self, tool_name: str):
+        _tool_reg.register_tool_by_name(self, tool_name)
+
+    def _load_plan_tools_only(self):
+        _tool_reg.load_plan_tools_only(self)
+
+    def _load_structural_tools(self, load_planning: bool = False, load_skills: bool = False, include_always_on: bool = False):
+        _tool_reg.load_structural_tools(self, load_planning=load_planning, load_skills=load_skills, include_always_on=include_always_on)
+
     def load_default_tools(self):
-        from logicore.tasks import get_task_tools, get_task_tool_schemas, get_task_tools_with_context
-        # Ensure task manager is initialized
-        self._ensure_task_manager()
-        # Use context-based tools if available (multi-agent safe)
-        tools = get_task_tools_with_context(self._task_tool_context) if self._task_tool_context else get_task_tools()
-        # Register task-tool executors unconditionally so the agent can always
-        # plan and track multi-step work.
-        for tool in tools:
-            self.tool_executor.register_custom_tool(tool.name, tool.run)
-        # The full internal tool set (ALL_TOOL_SCHEMAS) already includes the
-        # task tools. Only add their schemas separately when the loaded set
-        # does not already contain them, otherwise they are rendered twice in
-        # the system prompt (duplicate tool definitions + token bloat).
-        loaded_names = {t.get("function", {}).get("name") for t in ALL_TOOL_SCHEMAS}
-        task_schemas = get_task_tool_schemas()
-        if not any(s.get("function", {}).get("name") in loaded_names for s in task_schemas):
-            self.internal_tools.extend(task_schemas)
-        self.internal_tools.extend(ALL_TOOL_SCHEMAS)
-        self.supports_tools = True
-        self._load_default_skills()
-        self._rebuild_system_prompt_with_tools()
-    
+        _tool_reg.load_default_tools(self)
+
     def load_tools_preset(self, preset: str):
-        if preset == "full":
-            self.load_default_tools()
-            return
-        if preset not in TOOL_PRESETS:
-            return
-        preset_tools = TOOL_PRESETS[preset]
-        from logicore.tasks import get_task_tools, get_task_tool_schemas, get_task_tools_with_context
-        # Ensure task manager is initialized
-        self._ensure_task_manager()
-        # Use context-based tools if available (multi-agent safe)
-        tools = get_task_tools_with_context(self._task_tool_context) if self._task_tool_context else get_task_tools()
-        # Register task-tool executors unconditionally so the agent can always
-        # plan and track multi-step work.
-        for tool in tools:
-            self.tool_executor.register_custom_tool(tool.name, tool.run)
-        from logicore.tools.registry import ToolRegistry
-        temp_registry = ToolRegistry(enabled_tools=preset_tools)
-        # Avoid duplicating task-tool schemas: only add them if the preset does
-        # not already include them (the smart/copilot presets do, minimal/
-        # lightweight/webdev do not).
-        loaded_names = {t.get("function", {}).get("name") for t in temp_registry.schemas}
-        task_schemas = get_task_tool_schemas()
-        if not any(s.get("function", {}).get("name") in loaded_names for s in task_schemas):
-            self.internal_tools.extend(task_schemas)
-        self.internal_tools.extend(temp_registry.schemas)
-        self.supports_tools = True
-        self._load_default_skills_for_preset(preset)
-        self._rebuild_system_prompt_with_tools()
-    
+        _tool_reg.load_tools_preset(self, preset)
+
     def set_system_prompt(self, system_prompt: str):
         self._custom_system_message = system_prompt
         self._rebuild_system_prompt_with_tools()
@@ -1260,78 +913,17 @@ class Agent:
         is_destructive: Optional[bool] = None,
         requires_approval: Optional[bool] = None,
     ):
-        self.internal_tools.append(schema)
-        fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}
-        tool_name = fn.get("name")
-        if tool_name:
-            self.tool_executor.register_custom_tool(
-                tool_name,
-                executor,
-                description=str(fn.get("description") or getattr(executor, "__doc__", "") or ""),
-                schema=schema,
-                is_read_only=is_read_only,
-                is_destructive=is_destructive,
-                requires_approval=requires_approval,
-            )
-            self.supports_tools = True
-            self._rebuild_system_prompt_with_tools()
+        _tool_reg.add_custom_tool(
+            self,
+            schema,
+            executor,
+            is_read_only=is_read_only,
+            is_destructive=is_destructive,
+            requires_approval=requires_approval,
+        )
 
     def register_tool_from_function(self, func: Callable):
-        import re
-        name = func.__name__
-        raw_doc = func.__doc__ or "No description provided."
-        
-        doc_lines = raw_doc.strip().split('\n')
-        description_lines = []
-        param_docs = {}
-        
-        in_args_section = False
-        for line in doc_lines:
-            stripped = line.strip()
-            sphinx_match = re.match(r':param\s+(\w+)\s*:(.*)', stripped)
-            if sphinx_match:
-                param_docs[sphinx_match.group(1)] = sphinx_match.group(2).strip()
-                continue
-            if stripped.lower() in ('args:', 'arguments:', 'parameters:', 'params:'):
-                in_args_section = True
-                continue
-            if stripped.lower().rstrip(':') in ('returns', 'raises', 'yields', 'examples', 'note', 'notes'):
-                in_args_section = False
-                continue
-            if in_args_section and stripped:
-                arg_match = re.match(r'(\w+)\s*(?:\([^)]*\))?\s*:(.*)', stripped)
-                if arg_match:
-                    param_docs[arg_match.group(1)] = arg_match.group(2).strip()
-                continue
-            if not in_args_section and stripped:
-                description_lines.append(stripped)
-        
-        description = ' '.join(description_lines) if description_lines else raw_doc.strip()
-        
-        sig = inspect.signature(func)
-        from typing import get_type_hints
-        type_hints = get_type_hints(func)
-        
-        parameters = {"type": "object", "properties": {}, "required": []}
-        for param_name, param in sig.parameters.items():
-            if param_name == 'self': continue
-            py_type = type_hints.get(param_name, str)
-            json_type = "string"
-            if py_type == int: json_type = "integer"
-            elif py_type == float: json_type = "number"
-            elif py_type == bool: json_type = "boolean"
-            elif py_type == list: json_type = "array"
-            elif py_type == dict: json_type = "object"
-            pdesc = param_docs.get(param_name, f"The {param_name.replace('_', ' ')} value")
-            parameters["properties"][param_name] = {"type": json_type, "description": pdesc}
-            if param.default == inspect.Parameter.empty:
-                parameters["required"].append(param_name)
-                
-        schema = {
-            "type": "function",
-            "function": {"name": name, "description": description.strip(), "parameters": parameters}
-        }
-        self.add_custom_tool(schema, func)
+        _tool_reg.register_tool_from_function(self, func)
 
     def _build_context_diagnostics(self, policy) -> Dict[str, Any]:
         resolved = getattr(self, "context_resolved_policy", None)
@@ -1339,7 +931,6 @@ class Agent:
             "context_mode": getattr(self, "context_mode", "off"),
             "context_policy": getattr(self, "context_policy", None),
             "context_profile": getattr(self, "context_profile", None),
-            "context_services": getattr(self, "context_services", None),
             "policy_version": getattr(policy, "version", 2),
             "policy_hash": getattr(resolved, "hash", "") if resolved is not None else "",
             "context_window": getattr(resolved, "window", None) if resolved is not None else None,
@@ -1393,89 +984,19 @@ class Agent:
         return self.sessions[session_id]
 
     def _restore_session_from_storage(self, session_id: str):
-        """Load a previous session from storage and reconstruct the in-memory state.
-
-        Returns ``None`` when no prior data exists or storage is not configured.
-        The current agent's system prompt is always used (not the stored one),
-        so prompt updates are automatically picked up.
-        """
-        if not self._storage or not self._storage.initialized:
-            return None
-        try:
-            stored = self._storage.load_session(session_id)
-            if not stored:
-                return None
-            logger.debug(
-                "[Agent] restoring session %s from storage | messages=%d",
-                session_id, len(stored),
-            )
-            # Reconstruct: use current system prompt, restore conversation history
-            session = AgentSession(session_id, self.default_system_message)
-            # Strip old system message(s) but preserve compression summaries
-            history = []
-            for m in stored:
-                if m.get("role") == "system":
-                    content = m.get("content", "")
-                    # Keep compression summaries (they contain vital context)
-                    if "Previous Conversation Summary" in content:
-                        history.append(m)
-                else:
-                    history.append(m)
-            # Rebuild messages list: current system prompt + old conversation
-            session.messages = [{"role": "system", "content": self.default_system_message}] + history
-            # Restore metadata (tags, last_tool_directory, etc.)
-            saved_meta = self._storage.load_session_metadata(session_id)
-            if saved_meta:
-                # Rehydrate VFS files from Tier-3 assets folder using the stored refs
-                refs = saved_meta.pop("_vfs_files", None)
-                if refs:
-                    for ref in refs:
-                        try:
-                            data = self._storage.load_attachment(ref["path"])
-                            if data is None:
-                                continue
-                            content = data.decode("utf-8") if ref.get("mime", "").startswith("text/") or self._is_text(data) else data.decode("utf-8", "replace")
-                            session.files[ref["name"]] = content
-                        except Exception as fe:
-                            if self.debug:
-                                logger.warning("[Agent] failed to restore file %s: %s", ref.get("name"), fe)
-                session.metadata.update(saved_meta)
-            return session
-        except Exception as e:
-            if self.debug:
-                logger.warning("[Agent] failed to restore session %s: %s", session_id, e)
-            return None
+        return _storage_bridge.restore_session_from_storage(self, session_id)
 
     @staticmethod
     def _is_text(data: bytes) -> bool:
-        """Heuristic: treat content as text if it decodes cleanly as UTF-8."""
-        try:
-            data.decode("utf-8")
-            return True
-        except UnicodeDecodeError:
-            return False
+        return _storage_bridge.is_text_bytes(data)
 
     @staticmethod
     def _safe_file_id(name: str) -> str:
-        """Turn a VFS filename into a filesystem-safe, unique-per-session id."""
-        import re
-        base = re.sub(r"[^A-Za-z0-9._-]", "_", name)
-        if not base:
-            base = "file"
-        return base
+        return _storage_bridge.safe_file_id(name)
 
     @staticmethod
     def _guess_mime(name: str) -> str:
-        """Best-effort MIME guess from a filename extension."""
-        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-        return {
-            "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
-            "gif": "image/gif", "webp": "image/webp", "svg": "image/svg+xml",
-            "pdf": "application/pdf", "txt": "text/plain", "csv": "text/csv",
-            "json": "application/json", "md": "text/markdown", "html": "text/html",
-            "htm": "text/html", "css": "text/css", "js": "text/javascript",
-            "zip": "application/zip",
-        }.get(ext, "application/octet-stream")
+        return _storage_bridge.guess_mime(name)
 
     def clear_session(self, session_id: str = "default"):
         lock = self._session_locks.get(session_id) if hasattr(self, "_session_locks") else None
@@ -1525,9 +1046,9 @@ class Agent:
         del self.sessions[session_id]
         self.tool_executor.clear_session_approvals(session_id)
         if session_id == "default":
-            self._task_manager = None
-            self._task_store = None
-            self._task_tool_context = None
+            self._default_task_manager = None
+            self._default_task_store = None
+            self._default_task_tool_context = None
         self._task_managers.pop(session_id, None)
         self._task_stores.pop(session_id, None)
         self._task_tool_contexts.pop(session_id, None)
@@ -1568,93 +1089,22 @@ class Agent:
         self.tool_executor.set_callbacks(**{k: v for k, v in kwargs.items() if k.startswith("on_tool")})
 
     def _is_reminder_like_request(self, text: Any) -> bool:
-        request = str(text or "").lower()
-        return bool(re.search(r"\b(remind|reminder|notify|notification|ping me|in next \d+\s*(sec|second|seconds|min|minute|minutes))\b", request))
+        return _exec_summary.is_reminder_like_request(text)
 
     def _has_unverified_reminder_claim(self, content: str) -> bool:
-        response = (content or "").lower()
-        claim_patterns = [
-            r"\b(i('| wi)?ll|i can|got it)\b.*\b(remind|reminder|ping|notify)\b",
-            r"\b(pop|ping)\b.*\b(in\s+\d+\s*(sec|second|seconds|min|minute|minutes))\b",
-            r"\bi('| wi)?ll\s+.*\b(in\s+\d+\s*(sec|second|seconds|min|minute|minutes))\b",
-        ]
-        return any(re.search(pattern, response) for pattern in claim_patterns)
+        return _exec_summary.has_unverified_reminder_claim(content)
 
     def _extract_reminder_window_seconds(self, text: Any) -> Optional[int]:
-        request = str(text or "").lower()
-        m = re.search(r"(\d+)\s*(sec|second|seconds|min|minute|minutes|hr|hour|hours)", request)
-        if not m:
-            return None
-        value = int(m.group(1))
-        unit = m.group(2)
-        if unit.startswith("sec"): return value
-        if unit.startswith("min"): return value * 60
-        if unit.startswith("hr") or unit.startswith("hour"): return value * 3600
-        return None
+        return _exec_summary.extract_reminder_window_seconds(text)
 
     def _build_reminder_routing_hint(self, text: Any, tool_names: List[str]) -> Optional[str]:
-        if not self._is_reminder_like_request(text):
-            return None
-        seconds = self._extract_reminder_window_seconds(text)
-        has_cron = "add_cron_job" in tool_names
-        if seconds is not None and seconds < 60:
-            return (
-                "<reminder_routing_hint>\n"
-                "User requested a sub-minute reminder. Cron tools are minute-granularity and cannot satisfy seconds-level reminders. "
-                "Do not call add_cron_job for this request.\n"
-                "</reminder_routing_hint>"
-            )
-        if has_cron:
-            return (
-                "<reminder_routing_hint>\n"
-                "For reminder/scheduling requests that are minute-level or greater, prefer cron tools first.\n"
-                "</reminder_routing_hint>"
-            )
-        return None
+        return _exec_summary.build_reminder_routing_hint(text, tool_names)
 
     def _normalize_tool_paths(self, session: AgentSession, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        if not isinstance(args, dict):
-            return args
-        file_tools = {"read_file", "edit_file", "write_file", "delete_file"}
-        if tool_name not in file_tools:
-            return args
-        file_path = args.get("file_path")
-        if not isinstance(file_path, str) or not file_path.strip():
-            return args
-        path_str = file_path.strip()
-        if os.path.isabs(path_str):
-            return args
-        if any(sep in path_str for sep in ("/", "\\")):
-            return args
-        last_dir = session.metadata.get("last_tool_directory")
-        if not isinstance(last_dir, str) or not last_dir:
-            return args
-        candidate = os.path.join(last_dir, path_str)
-        if tool_name == "write_file" or os.path.exists(candidate):
-            normalized = args.copy()
-            normalized["file_path"] = candidate
-            return normalized
-        return args
+        return _exec_summary.normalize_tool_paths(session, tool_name, args)
 
     def _update_tool_directory_context(self, session: AgentSession, tool_name: str, args: Dict[str, Any], result: Dict[str, Any]):
-        if not isinstance(result, dict) or not bool(result.get("success")):
-            return
-        if tool_name == "list_files":
-            directory = args.get("directory") if isinstance(args, dict) else None
-            if isinstance(directory, str) and directory.strip() and directory.strip() != ".":
-                session.metadata["last_tool_directory"] = os.path.normpath(directory.strip())
-            return
-        if tool_name in {"write_file", "read_file", "edit_file", "delete_file"} and isinstance(args, dict):
-            file_path = args.get("file_path")
-            if not isinstance(file_path, str) or not file_path.strip():
-                return
-            normalized = os.path.normpath(file_path.strip())
-            if os.path.isdir(normalized):
-                session.metadata["last_tool_directory"] = normalized
-            else:
-                parent = os.path.dirname(normalized)
-                if parent:
-                    session.metadata["last_tool_directory"] = parent
+        _exec_summary.update_tool_directory_context(session, tool_name, args, result)
 
     def _serialize_tool_result_for_model(
         self, tool_name: str, result: Dict[str, Any], reused: bool = False, session_id: str = "default"
@@ -1675,7 +1125,9 @@ class Agent:
         self._task_managers[session_id] = manager
         self._task_tool_contexts[session_id] = context
         if session_id == "default":
-            self._task_store, self._task_manager, self._task_tool_context = store, manager, context
+            self._default_task_store = store
+            self._default_task_manager = manager
+            self._default_task_tool_context = context
         if session_id not in self._session_progress_writers:
             self._session_progress_writers[session_id] = SessionProgressWriter(
                 workspace_root=str(settings.paths.sessions_dir),
@@ -1693,7 +1145,52 @@ class Agent:
 
     @_task_manager.setter
     def _task_manager(self, value):
-        self._default_task_manager = value
+        sid = self._active_session_id.get()
+        if sid is not None:
+            if value is None:
+                self._task_managers.pop(sid, None)
+            else:
+                self._task_managers[sid] = value
+            if sid == "default":
+                self._default_task_manager = value
+        else:
+            self._default_task_manager = value
+
+    @property
+    def _task_store(self):
+        sid = self._active_session_id.get()
+        return self._task_stores.get(sid) if sid is not None else getattr(self, "_default_task_store", None)
+
+    @_task_store.setter
+    def _task_store(self, value):
+        sid = self._active_session_id.get()
+        if sid is not None:
+            if value is None:
+                self._task_stores.pop(sid, None)
+            else:
+                self._task_stores[sid] = value
+            if sid == "default":
+                self._default_task_store = value
+        else:
+            self._default_task_store = value
+
+    @property
+    def _task_tool_context(self):
+        sid = self._active_session_id.get()
+        return self._task_tool_contexts.get(sid) if sid is not None else getattr(self, "_default_task_tool_context", None)
+
+    @_task_tool_context.setter
+    def _task_tool_context(self, value):
+        sid = self._active_session_id.get()
+        if sid is not None:
+            if value is None:
+                self._task_tool_contexts.pop(sid, None)
+            else:
+                self._task_tool_contexts[sid] = value
+            if sid == "default":
+                self._default_task_tool_context = value
+        else:
+            self._default_task_tool_context = value
 
     @property
     def execution_log(self):
@@ -1876,7 +1373,7 @@ class Agent:
                             StreamEventType.DONE, {"content": emitter.final or "", "cancelled": True}
                         ))
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/agent/base.py:%d", 1376, exc_info=True)
                     if emitter.final is None:
                         emitter.final = ""
                 except Exception as e:  # isolate unexpected producer errors
@@ -1885,7 +1382,7 @@ class Agent:
                             StreamEventType.ERROR, {"message": str(e), "recoverable": False}
                         ))
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/agent/base.py:%d", 1385, exc_info=True)
                     emitter.final = f"Error during execution: {e}"
                 finally:
                     try:
@@ -2035,90 +1532,49 @@ class Agent:
     def get_execution_summary(self, session_id: Optional[str] = None) -> List[str]:
         return self._execution_logs.get(session_id, []) if session_id is not None else self.execution_log
     
-    def print_execution_summary(self) -> str:
-        if not self.execution_log:
+    def print_execution_summary(self, session_id: Optional[str] = None) -> str:
+        entries = self.get_execution_summary(session_id)
+        if not entries:
             return "No execution logged"
-        return "\n".join(self.execution_log)
+        return "\n".join(entries)
     
-    def get_execution_summary_dict(self) -> Optional[Dict[str, Any]]:
-        if not self.execution_log:
+    def get_execution_summary_dict(self, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        entries = self.get_execution_summary(session_id)
+        if not entries:
             return None
-        return {"log": self.execution_log}
+        return {"log": entries}
     
-    def get_execution_summary_json(self) -> Optional[str]:
-        if not self.execution_log:
+    def get_execution_summary_json(self, session_id: Optional[str] = None) -> Optional[str]:
+        entries = self.get_execution_summary(session_id)
+        if not entries:
             return None
-        return json.dumps({"log": self.execution_log}, indent=2)
+        return json.dumps({"log": entries}, indent=2)
 
-    def _generate_execution_summary(self) -> str:
-        if not self.execution_log:
-            return "No execution steps were recorded."
-        summary_parts = ["## Execution Summary", "", f"I completed **{len(self.execution_log)} execution steps**.", ""]
-
-        # Extract tool calls with success/failure status
-        tool_calls = [log for log in self.execution_log if "SUCCEEDED" in log or "FAILED" in log]
-        if tool_calls:
-            summary_parts.append("### Tools Used")
-            summary_parts.append("```")
-            for entry in tool_calls[-20:]:
-                summary_parts.append(entry)
-            summary_parts.append("```")
-
-        # Extract file operations
-        files_created = set()
-        files_modified = set()
-        for log in self.execution_log:
-            log_lower = log.lower()
-            if "write_file" in log_lower or "created file" in log_lower:
-                # Try to extract file path
-                for part in log.split():
-                    if part.endswith(('.py', '.js', '.ts', '.txt', '.md', '.json', '.html', '.css')):
-                        files_created.add(part.rstrip(','))
-            elif "edit_file" in log_lower or "edited file" in log_lower or "modified" in log_lower:
-                for part in log.split():
-                    if part.endswith(('.py', '.js', '.ts', '.txt', '.md', '.json', '.html', '.css')):
-                        files_modified.add(part.rstrip(','))
-
-        if files_created or files_modified:
-            summary_parts.append("### Files Affected")
-            if files_created:
-                summary_parts.append("**Created:**")
-                for f in sorted(files_created):
-                    summary_parts.append(f"- `{f}`")
-            if files_modified:
-                summary_parts.append("**Modified:**")
-                for f in sorted(files_modified):
-                    summary_parts.append(f"- `{f}`")
-            summary_parts.append("")
-
-        # Extract test results
-        test_results = [log for log in self.execution_log if "test" in log.lower() and ("pass" in log.lower() or "fail" in log.lower() or "error" in log.lower())]
-        if test_results:
-            summary_parts.append("### Test Results")
-            summary_parts.append("```")
-            for entry in test_results[-10:]:
-                summary_parts.append(entry)
-            summary_parts.append("```")
-
-        return "\n".join(summary_parts)
+    def _generate_execution_summary(self, session_id: Optional[str] = None) -> str:
+        return _exec_summary.format_execution_summary(self.get_execution_summary(session_id))
 
     # === Cleanup ===
     
     async def cleanup(self):
         for manager in self.tool_executor.mcp_managers:
             await manager.cleanup()
-        # Stop the snapshot worker so its thread doesn't block process exit
+        # Stop the snapshot worker off-loop so drain_timeout never blocks the event loop
         if self._storage and hasattr(self._storage, 'close'):
+            def _close_storage():
+                try:
+                    self._storage.close(drain_timeout=2.0)
+                except TypeError:
+                    self._storage.close()
             try:
-                self._storage.close(drain_timeout=2.0)
-            except Exception:
-                pass
+                await asyncio.to_thread(_close_storage)
+            except Exception as exc:
+                logger.debug(f"[Agent] Storage close failed during cleanup: {exc}")
         # Persistent memory plugins: flush buffered deltas (crash-safe outbox)
         # and stop their daemon workers. Off-loop: close() may drain briefly.
         for _plugin in list(getattr(self, "_plugins", []) or []):
             try:
                 await asyncio.to_thread(_plugin.close)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"[Agent] Plugin close failed during cleanup: {exc}")
         self._plugins = []
         self._memory = None

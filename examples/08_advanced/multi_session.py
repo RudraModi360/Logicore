@@ -20,7 +20,6 @@ async def run(provider: str, model: str):
     agent = MCPAgent(
         provider=provider,
         model=model,
-        debug=False,
     )
 
     print("Multi-Session Agent")

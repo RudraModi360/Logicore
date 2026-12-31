@@ -6,6 +6,8 @@ Provides structured planning with user approval before execution.
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import json
 import uuid
@@ -277,7 +279,7 @@ class PlanService:
                 plan = Plan.from_dict(data)
                 self._plans[plan.id] = plan
             except (json.JSONDecodeError, KeyError):
-                pass  # Skip corrupted files
+                logger.debug("Ignored exception in logicore/runtime/planner/service.py:%d", 280, exc_info=True)  # Skip corrupted files
     
     def _save_plan(self, plan: Plan) -> None:
         """Save a plan to disk."""

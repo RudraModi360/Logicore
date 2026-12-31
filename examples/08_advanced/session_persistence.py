@@ -22,12 +22,11 @@ async def run(provider: str, model: str):
     # 3-tier storage: database + snapshots + media
     storage = create_storage()
 
-    agent = Agent(
-        provider=provider,
-        model=model,
-        storage=storage,
-        debug=False,
-        telemetry=True,
+    agent = (
+        Agent(provider=provider, model=model)
+        .configure_telemetry(telemetry=True, debug=False)
+        .configure_tools()
+        .use(storage)
     )
 
     # Create or resume a named session

@@ -87,8 +87,11 @@ def test_final_no_tool_turn_captured_e2e(tmp_path):
     mem = PersistentMemory(_global_cfg(
         tmp_path, provider=worker, checkpoint_salient_turns=1,
     ))
-    agent = Agent(
-        provider=_FakeProvider(), workspace_root=str(tmp_path), tools=[], memory=mem,
+    agent = (
+        Agent(provider=_FakeProvider())
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_tools(tools=[])
+        .use(mem)
     )
 
     async def go():
@@ -119,7 +122,7 @@ def test_workspace_root_resolution_never_pollutes(tmp_path):
     assert explicit.workspace_root(str(tmp_path / "ws")) == tmp_path / "explicit"
 
     mem = PersistentMemory(cfg)
-    agent = Agent(provider=DummyProvider(), workspace_root=str(tmp_path), tools=[])
+    agent = Agent(provider=DummyProvider()).configure_permissions(workspace_root=str(tmp_path)).configure_tools(tools=[])
     agent.use(mem)
     assert (tmp_path / ".logicore" / "memory" / "entries").is_dir()
     # Project root stays clean of memory-store directories/files.
@@ -270,7 +273,7 @@ def test_plugin_compaction_wiring_flushes_buffer(tmp_path):
     mem = PersistentMemory(_global_cfg(
         tmp_path, provider=worker, checkpoint_salient_turns=99,  # no checkpoint flush
     ))
-    agent = Agent(provider=DummyProvider(), workspace_root=str(tmp_path), tools=[])
+    agent = Agent(provider=DummyProvider()).configure_permissions(workspace_root=str(tmp_path)).configure_tools(tools=[])
     agent.use(mem)
 
     exp = agent.context_engine._get_experiment_adapter()

@@ -136,14 +136,11 @@ def test_live_p2_azure_deepseek_three_modalities(tmp_path):
     from logicore import Agent
 
     model = env.get("LOGICORE_AZURE_MODEL", "DeepSeek-V4.1-Flash-1017")
-    agent = Agent(
-        provider="azure",
-        model=model,
-        api_key=key,
-        endpoint=ep,
-        workspace_root=str(tmp_path),
-        tools=["read_file", "view_image"],
-        save_transcripts=False,
+    agent = (
+        Agent(provider="azure", model=model, api_key=key, endpoint=ep)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "view_image"])
     )
     asyncio.run(_run_three_modality_suite(agent, f"AZURE:{model}", tmp_path, "live-p2-azure"))
 
@@ -157,13 +154,11 @@ def test_live_p2_gemini_31_flash_lite_three_modalities(tmp_path):
     from logicore import Agent
 
     model = env.get("LOGICORE_GEMINI_MODEL", "gemini-3.1-flash-lite")
-    agent = Agent(
-        provider="gemini",
-        model=model,
-        api_key=key,
-        workspace_root=str(tmp_path),
-        tools=["read_file", "view_image"],
-        save_transcripts=False,
+    agent = (
+        Agent(provider="gemini", model=model, api_key=key)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "view_image"])
     )
     asyncio.run(_run_three_modality_suite(agent, f"GEMINI:{model}", tmp_path, "live-p2-gemini"))
 
@@ -186,13 +181,12 @@ def test_live_p2_ollama_local_three_modalities(tmp_path):
         pytest.skip("No Ollama models installed")
 
     model = os.environ.get("LOGICORE_OLLAMA_MODEL") or models[0]
-    agent = Agent(
-        provider="ollama",
-        model=model,
-        workspace_root=str(tmp_path),
-        tools=["read_file", "view_image"],
-        reasoning_level="off",
-        save_transcripts=False,
+    agent = (
+        Agent(provider="ollama", model=model)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_reasoning("off")
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "view_image"])
     )
     assert agent.provider.supports(ProviderCapability.VISION) is True, f"{model} did not detect VISION"
     asyncio.run(_run_three_modality_suite(agent, f"OLLAMA:{model}", tmp_path, "live-p2-ollama"))
@@ -212,13 +206,11 @@ def test_live_p2_groq_text_and_cross_provider_vision_model(tmp_path):
     code_img = _make_static_code_image(tmp_path / "groq_card.png", code="4291")
 
     # 1. Text-only Groq agent: confirms vision is off by default and text + memory works.
-    agent_txt = Agent(
-        provider="groq",
-        model=groq_model,
-        api_key=groq_key,
-        workspace_root=str(tmp_path),
-        tools=["read_file", "view_image"],
-        save_transcripts=False,
+    agent_txt = (
+        Agent(provider="groq", model=groq_model, api_key=groq_key)
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=False)
+        .configure_tools(tools=["read_file", "view_image"])
     )
     assert agent_txt._is_vision_enabled() is False
 
@@ -238,14 +230,12 @@ def test_live_p2_groq_text_and_cross_provider_vision_model(tmp_path):
         # 2. Cross-provider vision_model routing: Groq handles text, Gemini handles vision frames!
         if gem_key:
             vis_prov = GeminiProvider(model_name="gemini-3.1-flash-lite", api_key=gem_key)
-            agent_hybrid = Agent(
-                provider="groq",
-                model=groq_model,
-                api_key=groq_key,
-                vision_model=vis_prov,
-                workspace_root=str(tmp_path),
-                tools=["read_file", "view_image"],
-                save_transcripts=False,
+            agent_hybrid = (
+                Agent(provider="groq", model=groq_model, api_key=groq_key)
+                .configure_vision(vision_model=vis_prov)
+                .configure_permissions(workspace_root=str(tmp_path))
+                .configure_context(save_transcripts=False)
+                .configure_tools(tools=["read_file", "view_image"])
             )
             assert agent_hybrid._is_vision_enabled() is True
             r_vis = await agent_hybrid.chat(

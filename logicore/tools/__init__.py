@@ -1,16 +1,12 @@
 from .registry import (
-    registry, 
-    lightweight_registry,
-    smart_registry,
-    copilot_registry,
-    execute_tool, 
+    execute_tool,
     execute_tool_lightweight,
     execute_tool_smart,
     ToolRegistry,
     TOOL_PRESETS,
     TOOL_CATEGORIES,
-    SAFE_TOOLS, 
-    DANGEROUS_TOOLS, 
+    SAFE_TOOLS,
+    DANGEROUS_TOOLS,
     APPROVAL_REQUIRED_TOOLS,
     ALWAYS_ON_TOOLS,
 )
@@ -41,11 +37,32 @@ from .plan import (
     get_plan_tool_schemas,
 )
 
-# Convenience for getting all schemas
-ALL_TOOL_SCHEMAS = registry.schemas
-LIGHTWEIGHT_TOOL_SCHEMAS = lightweight_registry.schemas
-SMART_TOOL_SCHEMAS = smart_registry.schemas
-COPILOT_TOOL_SCHEMAS = copilot_registry.schemas
+# Global registries and their schemas are built lazily on first access
+# (PEP 562) so importing logicore.tools instantiates no tools.
+_LAZY = {
+    "registry": None,
+    "lightweight_registry": None,
+    "smart_registry": None,
+    "copilot_registry": None,
+    "ALL_TOOL_SCHEMAS": "registry",
+    "LIGHTWEIGHT_TOOL_SCHEMAS": "lightweight_registry",
+    "SMART_TOOL_SCHEMAS": "smart_registry",
+    "COPILOT_TOOL_SCHEMAS": "copilot_registry",
+}
+
+
+def __getattr__(name: str):
+    if name in _LAZY:
+        import importlib
+
+        registry_module = importlib.import_module(".registry", __name__)
+        registry_name = _LAZY[name] or name
+        value = getattr(registry_module, registry_name)
+        if _LAZY[name] is not None:
+            value = value.schemas
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     'registry', 

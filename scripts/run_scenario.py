@@ -36,8 +36,6 @@ async def run_scenario(scenario: int, turns_file: str, max_iterations: int, mode
     agent = SmartAgent(
         provider="ollama",
         model=model,
-        debug=False,
-        telemetry=False,
         max_iterations=max_iterations,
     )
     agent.set_auto_approve_all(True)

@@ -81,36 +81,8 @@ class TestBaseSSRFCheck:
 
 
 # ---------------------------------------------------------------------------
-# 4. notifications.py uses EncodedCommand
+# 4. notifications.py removed as orphan during Gen 1/2 cleanup
 # ---------------------------------------------------------------------------
-
-class TestNotificationsEncodedCommand:
-    def test_encoded_command_used(self):
-        source = _read_source("cron/notifications.py")
-        assert "-EncodedCommand" in source, (
-            "notifications.py should use -EncodedCommand for PowerShell script execution"
-        )
-
-    def test_no_raw_command_flag(self):
-        source = _read_source("cron/notifications.py")
-        # Verify that -Command is not used for passing raw script text
-        # The only -Command usage should be -EncodedCommand
-        lines = source.splitlines()
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                continue
-            # Check for bare -Command usage (not -EncodedCommand)
-            if re.search(r'["\']-Command["\']', stripped) and "EncodedCommand" not in stripped:
-                pytest.fail(
-                    f"notifications.py should not use bare -Command flag: {stripped}"
-                )
-
-    def test_base64_encoding_present(self):
-        source = _read_source("cron/notifications.py")
-        assert "base64" in source and "b64encode" in source, (
-            "notifications.py should base64-encode scripts for EncodedCommand"
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -164,61 +136,23 @@ class TestUrlFetchMaxLength:
 
 
 # ---------------------------------------------------------------------------
-# 7. marker_service.py sanitizes filenames
+# 7–8. Removed obsolete checks (marker_service deleted; tracker has no subprocess)
 # ---------------------------------------------------------------------------
-
-class TestMarkerServiceSanitizesFilenames:
-    def test_filename_sanitization(self):
-        source = _read_source("services/marker_service.py")
-        # Verify filename sanitization logic exists (isalnum filtering)
-        assert "isalnum" in source, (
-            "marker_service.py should sanitize filenames using isalnum or similar filtering"
-        )
-
-    def test_stem_sanitized_before_use(self):
-        source = _read_source("services/marker_service.py")
-        # The stem should be sanitized before constructing the output path
-        assert "stem" in source, (
-            "marker_service.py should sanitize the filename stem before use"
-        )
 
 
 # ---------------------------------------------------------------------------
-# 8. telemetry tracker validates model names
+# 9. Persistent Memory v2 present; legacy user_profile_manager removed
 # ---------------------------------------------------------------------------
 
-class TestTrackerModelNameValidation:
-    def test_model_name_regex_exists(self):
-        source = _read_source("telemetry/tracker.py")
-        assert re.search(r"re\.match\(r'[^']+', model\)", source) is not None, (
-            "tracker.py should validate model names with a regex pattern"
+class TestMemoryV2Layout:
+    def test_memory_v2_module_exists(self):
+        assert (LOGICORE / "memory" / "plugin.py").exists(), (
+            "logicore/memory/plugin.py (Persistent Memory v2) should exist"
         )
 
-    def test_model_name_validation_pattern(self):
-        source = _read_source("telemetry/tracker.py")
-        # Should reject model names with shell injection characters
-        assert "^[a-zA-Z0-9._:-]+$" in source or re.search(
-            r"re\.match\(r'\^[^']+\$', model\)", source
-        ), (
-            "tracker.py should use a strict regex pattern for model name validation"
-        )
-
-
-# ---------------------------------------------------------------------------
-# 9. Dead code removed - memory module
-# ---------------------------------------------------------------------------
-
-class TestDeadCodeRemovedMemory:
-    def test_memory_module_does_not_exist(self):
-        memory_path = LOGICORE / "memory"
-        assert not memory_path.exists(), (
-            "logicore/memory/ should have been deleted (memory system removed)"
-        )
-
-    def test_memory_tools_py_does_not_exist(self):
-        memory_path = LOGICORE / "tools" / "memory.py"
-        assert not memory_path.exists(), (
-            "logicore/tools/memory.py should have been deleted (dead code)"
+    def test_memory_tools_py_exists(self):
+        assert (LOGICORE / "tools" / "memory.py").exists(), (
+            "logicore/tools/memory.py should exist"
         )
 
     def test_user_profile_manager_py_does_not_exist(self):

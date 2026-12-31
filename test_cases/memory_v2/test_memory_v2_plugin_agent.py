@@ -16,7 +16,15 @@ from ._fakes import DummyProvider, ScriptedWorkerProvider
 
 
 def _agent(tmp_path, **kw):
-    return Agent(provider=DummyProvider(), workspace_root=str(tmp_path), tools=[], **kw)
+    mem = kw.pop("memory", None)
+    agent = (
+        Agent(provider=DummyProvider())
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_tools(tools=[])
+    )
+    if mem is not None:
+        agent.use(mem)
+    return agent
 
 
 def _seed_entry(mem, slug="style"):
@@ -65,11 +73,16 @@ def test_use_attaches_tool_hook_and_frozen_index(tmp_path):
     mem.close()
 
 
-def test_constructor_memory_kwarg(tmp_path):
+def test_use_attaches_memory_fluent(tmp_path):
     cfg = PersistentMemoryConfig(scope="global", global_dir=str(tmp_path / "m"), worker_provider=None)
     mem = PersistentMemory(cfg)
     _seed_entry(mem)
-    agent = Agent(provider=DummyProvider(), workspace_root=str(tmp_path), tools=[], memory=mem)
+    agent = (
+        Agent(provider=DummyProvider())
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_tools(tools=[])
+        .use(mem)
+    )
     assert agent._memory is mem
     assert "read_memory" in agent.tool_executor.get_registered_tool_names()
     assert "Communication Style" in agent.default_system_message
@@ -199,7 +212,11 @@ def test_basic_agent_memory_delegation(tmp_path):
     cfg = PersistentMemoryConfig(scope="global", global_dir=str(tmp_path / "m"), worker_provider=None)
     mem = PersistentMemory(cfg)
     _seed_entry(mem)
-    wrapper = BasicAgent(name="B", provider=DummyProvider(), workspace_root=str(tmp_path), memory=mem)
+    wrapper = (
+        BasicAgent(name="B", provider=DummyProvider())
+        .configure_permissions(workspace_root=str(tmp_path))
+        .use(mem)
+    )
     assert wrapper.memory is mem
     assert "Communication Style" in wrapper._agent.default_system_message
     wrapper.unuse(mem)

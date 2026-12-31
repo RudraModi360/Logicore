@@ -55,10 +55,8 @@ async def main():
     agent = SmartAgent(
         provider="ollama",
         model="nemotron-3-ultra:cloud",
-        debug=True,
-        telemetry=True,
         max_iterations=60,
-    )
+    ).configure_telemetry(telemetry=True, debug=True)
     agent.set_auto_approve_all(True)
     session_id = "leadgen-research"
     on_event = make_console_stream_handler()

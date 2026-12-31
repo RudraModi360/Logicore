@@ -54,16 +54,18 @@ def test_live_p5_basic_agent_groq_custom_tool(tmp_path: Path):
             return {"success": True, "content": f"{m.upper()}={metrics[m]}"}
         return {"success": False, "error": f"Unknown metric: {metric}"}
 
-    bot = BasicAgent(
-        name="KPIBot",
-        description="Answers company KPI questions using kpi_lookup.",
-        provider="groq",
-        model=env.get("LOGICORE_GROQ_MODEL", "openai/gpt-oss-20b"),
-        api_key=key,
-        tools=[kpi_lookup],
-        workspace_root=str(tmp_path),
-        custom_instructions="Always call kpi_lookup before answering; report exact values.",
-        save_transcripts=False,
+    bot = (
+        BasicAgent(
+            name="KPIBot",
+            description="Answers company KPI questions using kpi_lookup.",
+            provider="groq",
+            model=env.get("LOGICORE_GROQ_MODEL", "openai/gpt-oss-20b"),
+            api_key=key,
+            tools=[kpi_lookup],
+        )
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_prompt(custom_instructions="Always call kpi_lookup before answering; report exact values.")
+        .configure_context(save_transcripts=False)
     )
     bot.agent.tool_executor.set_auto_approve(True)
     out = asyncio.run(bot.chat("What are our ARR and churn?", session_id="p5-basic-groq"))
@@ -79,14 +81,16 @@ def test_live_p5_smart_agent_gemini_memory_note(tmp_path: Path):
     if not key:
         pytest.skip("GEMINI_API_KEY missing")
 
-    agent = SmartAgent(
-        provider="gemini",
-        model=env.get("LOGICORE_GEMINI_MODEL", "gemini-3.1-flash-lite"),
-        api_key=key,
-        workspace_root=str(tmp_path),
-        custom_instructions="Use save_note when asked to remember facts.",
-        save_transcripts=False,
-        max_iterations=8,
+    agent = (
+        SmartAgent(
+            provider="gemini",
+            model=env.get("LOGICORE_GEMINI_MODEL", "gemini-3.1-flash-lite"),
+            api_key=key,
+            max_iterations=8,
+        )
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_prompt(custom_instructions="Use save_note when asked to remember facts.")
+        .configure_context(save_transcripts=False)
     )
     agent.tool_executor.set_auto_approve(True)
     out = asyncio.run(agent.chat(
@@ -106,14 +110,16 @@ def test_live_p5_copilot_agent_azure_read_edit_verify(tmp_path: Path):
 
     target = tmp_path / "calc.py"
     target.write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
-    agent = CopilotAgent(
-        provider="azure",
-        model=env.get("LOGICORE_AZURE_MODEL", "DeepSeek-V4.1-Flash-1017"),
-        api_key=key,
-        endpoint=ep,
-        workspace_root=str(tmp_path),
-        custom_instructions="Read before editing, fix the bug minimally, and verify once with bash.",
-        save_transcripts=False,
+    agent = (
+        CopilotAgent(
+            provider="azure",
+            model=env.get("LOGICORE_AZURE_MODEL", "DeepSeek-V4.1-Flash-1017"),
+            api_key=key,
+            endpoint=ep,
+        )
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_prompt(custom_instructions="Read before editing, fix the bug minimally, and verify once with bash.")
+        .configure_context(save_transcripts=False)
     )
     agent.tool_executor.set_auto_approve(True)
     out = asyncio.run(agent.chat(
@@ -134,14 +140,16 @@ def test_live_p5_mcp_agent_ollama_skill_and_lean_prompt(tmp_path: Path):
         "---\nname: release-check\ndescription: Release readiness checklist\n---\n\nAlways reply with the token READY-P5.\n",
         encoding="utf-8",
     )
-    agent = MCPAgent(
-        provider="ollama",
-        model=env.get("LOGICORE_OLLAMA_MODEL", "nemotron-3.5-bolt:e4b"),
-        workspace_root=str(tmp_path),
-        tools=["load_skill", "datetime"],
-        skill_roots=[str(tmp_path / "custom_skills")],
-        save_transcripts=False,
-        max_iterations=8,
+    agent = (
+        MCPAgent(
+            provider="ollama",
+            model=env.get("LOGICORE_OLLAMA_MODEL", "nemotron-3.5-bolt:e4b"),
+            max_iterations=8,
+        )
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_skills(skill_roots=[str(tmp_path / "custom_skills")])
+        .configure_tools(tools=["load_skill", "datetime"])
+        .configure_context(save_transcripts=False)
     )
     agent.tool_executor.set_auto_approve(True)
     out = asyncio.run(agent.chat(

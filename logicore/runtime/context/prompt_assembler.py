@@ -11,8 +11,11 @@ caused premature truncation (e.g. a 40k-char prompt reported as 40k
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import List, Dict, Any, Optional
+
+logger = logging.getLogger(__name__)
 
 from logicore.runtime.context.token_estimator import TokenEstimator
 
@@ -79,9 +82,9 @@ class PromptAssembler:
         if self.token_estimator.count_tokens(prompt) > self.max_tokens:
             prompt = self._truncate_semantic(prompt, self.max_tokens)
             if self.debug:
-                print(
-                    f"[ContextEngine] System prompt exceeded {self.max_tokens} tokens "
-                    f"and was truncated"
+                logger.debug(
+                    "[ContextEngine] System prompt exceeded %d tokens and was truncated",
+                    self.max_tokens,
                 )
 
         return prompt
@@ -156,9 +159,9 @@ class PromptAssembler:
         if self.token_estimator.count_tokens(prompt) > self.max_tokens:
             prompt = self._truncate_semantic(prompt, self.max_tokens)
             if self.debug:
-                print(
-                    f"[ContextEngine] Custom system prompt exceeded {self.max_tokens} "
-                    f"tokens and was truncated"
+                logger.debug(
+                    "[ContextEngine] Custom system prompt exceeded %d tokens and was truncated",
+                    self.max_tokens,
                 )
 
         return prompt

@@ -151,7 +151,7 @@ class _GatewaySummarizerLLM:
             if (accepts_var or "reasoning_effort" in params) and reasoning is not None:
                 chat_kw["reasoning_effort"] = reasoning
         except (TypeError, ValueError):
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 154, exc_info=True)
         coro = gateway.chat(messages, **chat_kw)
         future = asyncio.run_coroutine_threadsafe(coro, loop)
         try:
@@ -301,7 +301,7 @@ class ExperimentContextAdapter:
                 try:
                     sctx.manager.budget.tools_tokens = tools_tokens
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 304, exc_info=True)
 
     def distill_tool_result(self, tool_name, result, reused, session_id="default"):
         legacy = getattr(self, "_legacy", None)
@@ -437,7 +437,7 @@ class ExperimentContextAdapter:
             try:
                 return max(4096, int(window))
             except (TypeError, ValueError):
-                pass
+                logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 440, exc_info=True)
         policy = self.policy
         window = getattr(policy, "default_window", None) if policy is not None else None
         return max(4096, int(window or 128000))
@@ -517,16 +517,16 @@ class ExperimentContextAdapter:
         try:
             cfg.workspace_root = self._workspace_root()  # deviation #4 hook
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 520, exc_info=True)
         try:
             cfg.save_transcripts = self._save_transcripts_enabled()  # deviation #6
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 524, exc_info=True)
         try:
             cfg.vision = str(getattr(agent, "vision_mode", None) or os.environ.get("AGENT_VISION", "auto") or "auto").strip().lower()
             cfg.vision_model = str(getattr(agent, "vision_model", "") or "").strip()
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 529, exc_info=True)
         return cfg
 
     def _get_session(self, session_id: str, system_text: Optional[str]) -> _SessionCtx:
@@ -542,16 +542,20 @@ class ExperimentContextAdapter:
             safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(session_id or "default"))[:80] or "default"
             store.sid = safe_sid
             store.dir = os.path.join(store.root, safe_sid)
-            os.makedirs(store.spill_dir, exist_ok=True)
+            # No makedirs here: session/spill directories are created
+            # lazily by the writers that need them (_save_full, web spill,
+            # SessionStore append_*), so a transcripts-off prepare leaves
+            # no empty spill/ (or sessions/) tree behind.
             try:
                 store.transcript_count()
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 552, exc_info=True)
             if not self._save_transcripts_enabled():
                 # Default (deviation #6): keep sequence numbers advancing in
                 # memory (manager.add relies on them) but write nothing.
-                # Spill files are still written — clear/emergency stubs
-                # reference them mid-session.
+                # Spill files are still written on demand (their writers
+                # create spill/ when actually spilling) — clear/emergency
+                # stubs reference them mid-session.
                 def _append_transcript_counter_only(record, _store=store):
                     _store._transcript_seq += 1
                     return _store._transcript_seq
@@ -722,7 +726,7 @@ class ExperimentContextAdapter:
         try:
             sctx.manager.note("vision", action, **details)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 729, exc_info=True)
 
     @staticmethod
     def _extract_user_images(parts: List[Dict[str, Any]], manager: Any, step: int) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -948,14 +952,14 @@ class ExperimentContextAdapter:
                         if os.path.isfile(abs_path):
                             meta.setdefault("version", _exp_file_version(abs_path))
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 955, exc_info=True)
                     start = args.get("offset") or args.get("start_line") or args.get("start")
                     limit = args.get("limit") or args.get("max_lines")
                     try:
                         if start is not None and limit is not None:
                             meta.setdefault("range", [int(start), int(start) + int(limit) - 1])
                     except (TypeError, ValueError):
-                        pass
+                        logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 962, exc_info=True)
                 # Support both P0 clean text + native _meta/images AND legacy JSON envelopes.
                 tool_ok = bool(meta.get("ok", meta.get("success", True)))
                 try:
@@ -1013,7 +1017,7 @@ class ExperimentContextAdapter:
                 try:
                     sctx.manager.view.refresh_workspace()
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 1020, exc_info=True)
             transcripts_on = self._save_transcripts_enabled()
             prev_capture = self._capture_ctx
             self._capture_ctx = sctx if transcripts_on else None
@@ -1093,7 +1097,7 @@ class ExperimentContextAdapter:
                     getattr(self.agent, "max_iterations", 0) or sctx.manager.cfg.max_steps_per_turn
                 )
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/runtime/context/experiment_adapter.py:%d", 1100, exc_info=True)
             if transcripts_on:
                 self._write_prepare_dump(sctx, view, ephemeral)
             return view

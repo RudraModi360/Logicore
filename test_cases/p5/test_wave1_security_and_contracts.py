@@ -180,19 +180,19 @@ def test_r03_r04_r07_variant_contracts_and_no_duplicate_tools(tmp_path: Path):
     def add_nums(a: int, b: int) -> dict:
         return {"success": True, "content": str(a + b)}
 
-    basic = BasicAgent(name="Calc", description="Adds.", provider=_StubProvider(), tools=[add_nums], workspace_root=str(tmp_path))
+    basic = BasicAgent(name="Calc", description="Adds.", provider=_StubProvider(), tools=[add_nums]).configure_permissions(workspace_root=str(tmp_path))
     names = [t["function"]["name"] for t in asyncio.run(basic.get_all_tools())]
     assert names.count("add_nums") == 1
 
-    smart = SmartAgent(provider=_StubProvider(), workspace_root=str(tmp_path))
+    smart = SmartAgent(provider=_StubProvider()).configure_permissions(workspace_root=str(tmp_path))
     smart_names = {t["function"]["name"] for t in asyncio.run(smart.get_all_tools())}
     assert "update_plan" in smart_names and "read_file" in smart_names
 
-    cop = CopilotAgent(provider=_StubProvider(), tools=[add_nums], workspace_root=str(tmp_path))
+    cop = CopilotAgent(provider=_StubProvider()).configure_permissions(workspace_root=str(tmp_path)).configure_tools(tools=[add_nums])
     cop_names = [t["function"]["name"] for t in asyncio.run(cop.get_all_tools())]
     assert cop_names == ["add_nums"]
 
-    mcp = MCPAgent(provider=_StubProvider(), tool_preset="minimal", workspace_root=str(tmp_path))
+    mcp = MCPAgent(provider=_StubProvider()).configure_permissions(workspace_root=str(tmp_path)).configure_tools(tool_preset="minimal")
     sid = mcp.create_session()
     assert isinstance(sid, str)
     mcp_names = {t["function"]["name"] for t in asyncio.run(mcp.get_all_tools())}

@@ -5,6 +5,8 @@ web-UI-specific ``inspect_preview``.
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import hashlib
 import io
@@ -61,7 +63,7 @@ class _StandaloneAttachmentStore:
                 try:
                     os.unlink(tmp)
                 except OSError:
-                    pass
+                    logger.debug("Ignored exception in logicore/tools/vision.py:%d", 64, exc_info=True)
                 raise
         return "attachments/" + fname
 
@@ -149,7 +151,7 @@ class ViewImageTool(BaseTool):
                 if os.path.commonpath([resolved, blocked_real]) == blocked_real:
                     return None, f"Access denied: path is within system directory '{blocked}'"
             except (ValueError, OSError):
-                pass
+                logger.debug("Ignored exception in logicore/tools/vision.py:%d", 152, exc_info=True)
 
         active_root = ws_root or get_workspace_root()
         if active_root:
@@ -170,7 +172,7 @@ class ViewImageTool(BaseTool):
                         if os.path.commonpath([resolved, att_dir]) == att_dir:
                             ok = True
                     except (ValueError, OSError):
-                        pass
+                        logger.debug("Ignored exception in logicore/tools/vision.py:%d", 173, exc_info=True)
             if not ok:
                 return None, f"Access denied: path '{raw_path}' is outside workspace root"
 
@@ -184,7 +186,7 @@ class ViewImageTool(BaseTool):
                 if os.path.commonpath([resolved, root_real]) == root_real:
                     return os.path.relpath(resolved, root_real).replace("\\", "/")
             except (ValueError, OSError):
-                pass
+                logger.debug("Ignored exception in logicore/tools/vision.py:%d", 187, exc_info=True)
         return os.path.basename(resolved) or resolved
 
     def run(

@@ -20,7 +20,6 @@ async def run(provider: str, model: str):
     agent = CopilotAgent(
         provider=provider,
         model=model,
-        debug=False,
     )
 
     print(f"Agent: CopilotAgent (coding-focused)")

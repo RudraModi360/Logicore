@@ -19,11 +19,10 @@ from logicore.agent.permissions import PermissionMode
 
 
 async def run(provider: str, model: str, mode: str):
-    agent = Agent(
-        provider=provider,
-        model=model,
-        debug=True,
-        max_iterations=15,
+    agent = (
+        Agent(provider=provider, model=model, max_iterations=15)
+        .configure_telemetry(debug=True)
+        .configure_tools()
     )
 
     # Configure permission mode

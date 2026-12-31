@@ -1,3 +1,5 @@
+import logging
+logger = logging.getLogger(__name__)
 import os
 from typing import Any, Dict, Optional
 
@@ -40,7 +42,7 @@ class ImageHandler(BaseDocumentHandler):
             if callable(checker):
                 return bool(checker())
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/document/image.py:%d", 43, exc_info=True)
         return False
 
     def load(self) -> None:
@@ -49,7 +51,7 @@ class ImageHandler(BaseDocumentHandler):
         try:
             size_bytes = os.path.getsize(self.file_path)
         except OSError:
-            pass
+            logger.debug("Ignored exception in logicore/document/image.py:%d", 52, exc_info=True)
 
         self._metadata = {"size_bytes": size_bytes}
 
@@ -69,11 +71,11 @@ class ImageHandler(BaseDocumentHandler):
 
                     self._metadata["est_tokens"] = estimate_image_tokens(img.width, img.height)
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception in logicore/document/image.py:%d", 72, exc_info=True)
         except ImportError:
-            pass
+            logger.debug("Ignored exception in logicore/document/image.py:%d", 74, exc_info=True)
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/document/image.py:%d", 76, exc_info=True)
 
         if self._should_use_vision():
             dims = (

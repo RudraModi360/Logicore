@@ -210,12 +210,10 @@ def test_compat_adapter_delegates_experiment_mode():
 
 
 def test_default_context_mode_is_experiment():
-    import inspect
+    from logicore.agent.base import Agent
 
-    from logicore.agent import base as agent_base
-
-    source = inspect.getsource(agent_base.Agent.__init__)
-    assert 'context_mode or "experiment"' in source
+    agent = Agent(provider="custom", model="dummy", api_key="k", endpoint="http://127.0.0.1:1/v1/chat/completions")
+    assert agent.context_mode == "experiment"
 
 
 # ── save_transcripts flag ────────────────────────────────────────────────────
@@ -533,10 +531,11 @@ def test_chat_without_session_id_reuses_single_default_session(tmp_path, monkeyp
         def get_model_name(self):
             return self._model
 
-    agent = Agent(
-        provider=_FakeProvider(),
-        workspace_root=str(tmp_path),
-        save_transcripts=True,
+    agent = (
+        Agent(provider=_FakeProvider())
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_context(save_transcripts=True)
+        .configure_tools()
     )
 
     async def go():
@@ -609,6 +608,7 @@ def test_spill_aliases_rewritten_to_absolute_paths_and_harness_notes_present(tmp
             await adapter.prepare_messages(msgs, session_id="tx-spill")
             sctx = adapter._sessions["tx-spill"]
             spill_file = os.path.join(sctx.manager.store.spill_dir, "probe_spill.txt")
+            os.makedirs(os.path.dirname(spill_file), exist_ok=True)
             with open(spill_file, "w") as fh:
                 fh.write("full copy")
             msgs.append({"role": "user", "content": "details in spill/probe_spill.txt please"})
@@ -668,7 +668,11 @@ def test_string_tool_arguments_do_not_crash_turn(tmp_path, monkeypatch):
         def get_model_name(self):
             return self._model
 
-    agent = Agent(provider=_FakeProvider(), workspace_root=str(tmp_path))
+    agent = (
+        Agent(provider=_FakeProvider())
+        .configure_permissions(workspace_root=str(tmp_path))
+        .configure_tools()
+    )
     agent.set_auto_approve_all(True)
 
     async def go():
@@ -684,12 +688,10 @@ def test_string_tool_arguments_do_not_crash_turn(tmp_path, monkeypatch):
 
 
 def test_agent_save_transcripts_param_defaults_false():
-    import inspect
-
     from logicore.agent.base import Agent
 
-    param = inspect.signature(Agent.__init__).parameters["save_transcripts"]
-    assert param.default is False
+    agent = Agent(provider="custom", model="dummy", api_key="k", endpoint="http://127.0.0.1:1/v1/chat/completions")
+    assert agent.save_transcripts is False
 
 
 # ── Gateway stream helpers ───────────────────────────────────────────────────

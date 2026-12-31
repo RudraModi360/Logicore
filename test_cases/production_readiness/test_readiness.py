@@ -40,7 +40,6 @@ class TestCoreImports:
             "CustomProvider",
             "LLMProvider",
             "MCPClientManager",
-            "SessionManager",
             "TelemetryTracker",
             "ProviderGateway",
         ],
@@ -435,47 +434,52 @@ class TestProviderGateway:
 
 
 # ---------------------------------------------------------------------------
-# 9. Session Manager
+# 9. Storage Manager (replaced legacy logicore.session.SessionManager)
 # ---------------------------------------------------------------------------
-class TestSessionManager:
-    """SessionManager must be instantiable."""
+class TestStorageManager:
+    """StorageManager + SqliteBackend must be instantiable and persist sessions."""
 
     def test_importable(self):
-        from logicore.session.manager import SessionManager
+        from logicore.storage import StorageManager, SqliteBackend
 
-        assert SessionManager is not None
+        assert StorageManager is not None
+        assert SqliteBackend is not None
 
     def test_instantiation(self, tmp_path):
-        from logicore.session.manager import SessionManager, SessionStorage
+        from logicore.storage import StorageManager, SqliteBackend
 
-        db_path = str(tmp_path / "test_sessions.db")
-        storage = SessionStorage(db_path=db_path)
-        mgr = SessionManager(storage=storage)
-        assert mgr is not None
+        db = SqliteBackend(db_path=str(tmp_path / "test_sessions.db"))
+        mgr = StorageManager.from_backends(db=db)
+        try:
+            assert mgr is not None
+        finally:
+            mgr.close()
 
     def test_save_and_load(self, tmp_path):
-        from logicore.session.manager import SessionManager, SessionStorage
+        from logicore.storage import StorageManager, SqliteBackend
 
-        db_path = str(tmp_path / "test_sessions.db")
-        storage = SessionStorage(db_path=db_path)
-        mgr = SessionManager(storage=storage)
-
-        msgs = [{"role": "user", "content": "hello"}]
-        mgr.save_session("s1", msgs, metadata={"title": "Test"})
-        loaded = mgr.load_session("s1")
-        assert loaded == msgs
+        db = SqliteBackend(db_path=str(tmp_path / "test_sessions.db"))
+        mgr = StorageManager.from_backends(db=db)
+        try:
+            msgs = [{"role": "user", "content": "hello"}]
+            mgr.save_session("s1", msgs, metadata={"title": "Test"})
+            loaded = mgr.load_session("s1")
+            assert loaded == msgs
+        finally:
+            mgr.close()
 
     def test_list_sessions(self, tmp_path):
-        from logicore.session.manager import SessionManager, SessionStorage
+        from logicore.storage import StorageManager, SqliteBackend
 
-        db_path = str(tmp_path / "test_sessions.db")
-        storage = SessionStorage(db_path=db_path)
-        mgr = SessionManager(storage=storage)
-
-        mgr.save_session("s1", [{"role": "user", "content": "a"}])
-        mgr.save_session("s2", [{"role": "user", "content": "b"}])
-        sessions = mgr.list_sessions()
-        assert len(sessions) >= 2
+        db = SqliteBackend(db_path=str(tmp_path / "test_sessions.db"))
+        mgr = StorageManager.from_backends(db=db)
+        try:
+            mgr.save_session("s1", [{"role": "user", "content": "a"}])
+            mgr.save_session("s2", [{"role": "user", "content": "b"}])
+            sessions = mgr.list_sessions()
+            assert len(sessions) >= 2
+        finally:
+            mgr.close()
 
 
 # ---------------------------------------------------------------------------
@@ -594,7 +598,7 @@ class TestNoCircularImports:
             "logicore.providers.base",
             "logicore.gateway.gateway",
             "logicore.tools.registry",
-            "logicore.session.manager",
+            "logicore.storage.manager",
             "logicore.telemetry.tracker",
         ]
         for mod in modules:
@@ -672,8 +676,17 @@ class TestRequiredFilesExist:
     def test_logicore_py_typed(self):
         assert (LOGICORE_DIR / "py.typed").exists()
 
-    def test_mcp_json_exists(self):
-        assert (PROJECT_ROOT / "mcp.json").exists()
+    def test_mcp_config_loads_from_temp_file(self, tmp_path):
+        """Developer-local mcp.json is gitignored; verify config loading via tmp_path."""
+        import asyncio
+        import json
+        from logicore.mcp.client import MCPClientManager
+
+        cfg = tmp_path / "mcp.json"
+        cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+        mgr = MCPClientManager(config_path=str(cfg))
+        loaded = asyncio.run(mgr.load_config())
+        assert isinstance(loaded, dict)
 
 
 # ---------------------------------------------------------------------------
@@ -720,7 +733,7 @@ class TestPackageStructure:
             "mcp",
             "providers",
             "runtime",
-            "session",
+            "storage",
             "telemetry",
             "tools",
         ],

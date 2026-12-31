@@ -28,9 +28,8 @@ async def run(provider: str, model: str):
         model=model,
         mcp_config_path=mcp_config_path if os.path.exists(mcp_config_path) else None,
         deferred_tools=True,
-        debug=True,
         tool_threshold=100,
-    )
+    ).configure_telemetry(debug=True)
 
     if os.path.exists(mcp_config_path):
         await agent.init_mcp_servers()

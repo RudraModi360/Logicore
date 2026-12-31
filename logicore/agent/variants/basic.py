@@ -87,123 +87,133 @@ class BasicAgent:
         self,
         name: str = "Assistant",
         description: str = "A helpful AI assistant",
-        provider: str = "ollama",
-        model: str = None,
-        api_key: str = None,
-        endpoint: str = None,
-        tools: List[Union[Callable, BaseTool]] = None,
-        system_prompt: str = None,
-        debug: bool = False,
-        telemetry: bool = False,
+        provider: Union[Any, str] = "ollama",
+        model: Optional[str] = None,
+        api_key: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        tools: Optional[List[Union[Callable, BaseTool]]] = None,
+        system_prompt: Optional[str] = None,
         max_iterations: int = 20,
-        skills: list = None,
-        workspace_root: str = None,
-        tool_preset: str = None,
-        storage=None,
-        memory=None,
         model_config: Optional[Dict[str, Any]] = None,
-        context_policy: Optional[Dict[str, Any]] = None,
-        context_profile: Optional[str] = None,
-        context_services: Optional[Dict[str, Any]] = None,
-        context_mode: Optional[str] = None,
-        vision: str = "auto",
-        vision_model: Optional[Any] = None,
-        reasoning_level: str = "medium",
-        save_transcripts: bool = False,
-        custom_instructions: str = "",
-        skill_roots: Optional[List[str]] = None,
-        **kwargs
     ):
-        """
-        Create a new BasicAgent.
-        
-        Args:
-            name: Name of the agent (e.g., "ResearchBot", "CodeHelper")
-            description: What this agent does (used in system prompt)
-            provider: LLM provider - "ollama", "groq", or "gemini"
-            model: Model name (provider-specific)
-            api_key: API key for cloud providers (groq, gemini)
-            endpoint: Custom endpoint URL for providers with custom endpoints
-            tools: List of tools - can be functions or BaseTool instances
-            system_prompt: Custom system prompt (optional, auto-generated if not provided)
-            debug: Enable debug logging
-            max_iterations: Maximum tool call iterations per chat
-            tool_preset: Tool preset to use ("lightweight", "minimal", "webdev", "smart", "copilot", "full")
-                         If provided, loads preset tools IN ADDITION to custom tools.
+        """Create a BasicAgent with slim core args.
+
+        Chain fluent ``configure_*()`` and ``.use()`` methods for optional
+        telemetry, permissions, context, tool presets, skills, storage, or memory.
         """
         self.name = name
         self.description = description
         self.provider_name = provider
         self.model_name = model
-        self.debug = debug
-        self.custom_tools = tools or []
+        self.debug = False
+        self.custom_tools = list(tools) if tools else []
         self.custom_system_prompt = system_prompt
-        self._custom_instructions = custom_instructions or ""
-        self._workspace_root = workspace_root
+        self._custom_instructions = ""
+        self._workspace_root = None
 
-        # Create the underlying agent.
-        # When no tools are provided, default to "chatbot" preset
-        # (web_search + datetime + plan + task + skills) — ideal for
-        # general-purpose QA / chatbot use cases.
-        # When custom tools are provided, pass [] to Agent so Agent doesn't
-        # double-register callables that _register_tools() registers below.
-        if tools:
-            agent_tools = []
-            agent_preset = None
-        else:
-            agent_tools = []
-            agent_preset = tool_preset or "chatbot"
-
+        agent_preset = None if self.custom_tools else "chatbot"
         self._agent = Agent(
             provider=provider,
             model=model,
             api_key=api_key,
             endpoint=endpoint,
             system_prompt=system_prompt or "",
-            debug=debug,
-            telemetry=telemetry,
             max_iterations=max_iterations,
-            tools=agent_tools,
-            skills=skills,
-            workspace_root=workspace_root,
-            tool_preset=agent_preset,
-            storage=storage,
-            memory=memory,
             model_config=model_config,
-            context_policy=context_policy,
-            context_profile=context_profile,
-            context_services=context_services,
-            context_mode=context_mode,
-            vision=vision,
-            vision_model=vision_model,
-            reasoning_level=reasoning_level,
-            save_transcripts=save_transcripts,
-            custom_instructions=self._custom_instructions,
-            skill_roots=skill_roots,
         )
-        
-        # Register custom tools first (needed for tool descriptions in system prompt)
+        if agent_preset:
+            self._agent.configure_tools(tools=[], tool_preset=agent_preset)
+
         self._register_tools()
-        
-        # Build system prompt (now that tools are registered)
-        if system_prompt:
-            self._system_prompt = system_prompt
+        self._sync_system_prompt()
+        if self.custom_tools or self._agent.supports_tools:
+            self._agent.supports_tools = True
+
+    def _sync_system_prompt(self) -> None:
+        if self.custom_system_prompt:
+            self._system_prompt = self.custom_system_prompt
         else:
             self._system_prompt = self._build_system_prompt()
-        
-        # Update agent with final system prompt
         self._agent.default_system_message = self._system_prompt
-        # Persistent memory: this overwrite must not drop the frozen index
-        # section attached during Agent.__init__ (memory= kwarg).
         _mem_index = getattr(self._agent, "_persistent_memory_index", None)
         if _mem_index and _mem_index not in self._agent.default_system_message:
             self._agent.default_system_message = (
                 self._agent.default_system_message.rstrip() + "\n\n" + _mem_index
             )
-        
-        # Enable tool support if we have tools
-        if self.custom_tools or self._agent.supports_tools:
-            self._agent.supports_tools = True
+
+    # --- Fluent Modular Configuration (forwarded to underlying Agent) ---
+
+    def configure_telemetry(self, *, telemetry: bool = False, debug: bool = False) -> "BasicAgent":
+        self.debug = bool(debug)
+        self._agent.configure_telemetry(telemetry=telemetry, debug=debug)
+        return self
+
+    def configure_prompt(
+        self,
+        *,
+        role: Optional[str] = None,
+        custom_instructions: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+    ) -> "BasicAgent":
+        if custom_instructions is not None:
+            self._custom_instructions = custom_instructions
+        if system_prompt is not None:
+            self.custom_system_prompt = system_prompt
+        self._agent.configure_prompt(
+            role=role,
+            custom_instructions=custom_instructions,
+            system_prompt=system_prompt,
+        )
+        self._sync_system_prompt()
+        return self
+
+    def configure_permissions(
+        self,
+        *,
+        approval_timeout: Optional[float] = 120.0,
+        allow_tools: Optional[set] = None,
+        workspace_root: Optional[str] = None,
+    ) -> "BasicAgent":
+        if workspace_root is not None:
+            self._workspace_root = workspace_root
+        self._agent.configure_permissions(
+            approval_timeout=approval_timeout,
+            allow_tools=allow_tools,
+            workspace_root=workspace_root,
+        )
+        self._sync_system_prompt()
+        return self
+
+    def configure_context(self, **kwargs) -> "BasicAgent":
+        self._agent.configure_context(**kwargs)
+        return self
+
+    def configure_vision(self, **kwargs) -> "BasicAgent":
+        self._agent.configure_vision(**kwargs)
+        return self
+
+    def configure_reasoning(self, reasoning_level: str = "medium") -> "BasicAgent":
+        self._agent.configure_reasoning(reasoning_level)
+        return self
+
+    def configure_planning(self, **kwargs) -> "BasicAgent":
+        self._agent.configure_planning(**kwargs)
+        return self
+
+    def configure_skills(self, skills: Optional[list] = None, *, skill_roots: Optional[List[str]] = None) -> "BasicAgent":
+        self._agent.configure_skills(skills=skills, skill_roots=skill_roots)
+        return self
+
+    def configure_tools(self, tools: Optional[list] = None, *, tool_preset: Optional[str] = None, **kwargs) -> "BasicAgent":
+        self._agent.configure_tools(tools=tools, tool_preset=tool_preset, **kwargs)
+        self._sync_system_prompt()
+        return self
+
+    def attach_storage(self, storage: Any) -> Any:
+        return self._agent.attach_storage(storage)
+
+    def detach_storage(self) -> Any:
+        return self._agent.detach_storage()
     
     def _build_system_prompt(self) -> str:
         """Build a lean, OS-agnostic system prompt from agent name, description, and tools."""

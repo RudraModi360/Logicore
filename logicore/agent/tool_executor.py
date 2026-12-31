@@ -18,7 +18,7 @@ from enum import Enum
 from typing import Dict, Any, Callable, List, Optional, Tuple
 import logging
 
-from logicore.tools import execute_tool, SAFE_TOOLS, DANGEROUS_TOOLS, APPROVAL_REQUIRED_TOOLS
+from logicore.tools.registry import execute_tool, SAFE_TOOLS, DANGEROUS_TOOLS, APPROVAL_REQUIRED_TOOLS
 from logicore.tools.dedup import result_cache, semantic_analyzer, hash_tool_call
 from logicore.utils.colors import (
     colored, success, error, warning, info, bold, label, 
@@ -152,7 +152,7 @@ def classify_tool_risk(
             if hasattr(tool_obj, "is_destructive") and tool_obj.is_destructive(args):
                 return "critical", "BaseTool.is_destructive() returned True"
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/agent/tool_executor.py:%d", 155, exc_info=True)
 
     # Built-in dangerous / approval-gated lists MUST take precedence over
     # heuristic BaseTool.is_read_only() so bash and network_egress tools
@@ -167,7 +167,7 @@ def classify_tool_risk(
             if hasattr(tool_obj, "is_read_only") and tool_obj.is_read_only(args):
                 return "safe", "BaseTool.is_read_only() returned True"
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/agent/tool_executor.py:%d", 170, exc_info=True)
 
     if name in SAFE_TOOLS:
         return "safe", "built-in SAFE_TOOLS"
@@ -518,11 +518,14 @@ class ToolExecutor:
 
     def _lookup_tool_object(self, name: str) -> Any:
         try:
-            from logicore.tools.registry import registry as _global_registry
-            if _global_registry.has_tool(name):
-                return _global_registry.get_tool(name)
+            # Instantiate only the requested tool; building the full
+            # global registry just for a risk lookup is wasteful.
+            from logicore.tools.registry import get_tool_class
+            tool_class = get_tool_class(name)
+            if tool_class is not None:
+                return tool_class()
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/agent/tool_executor.py:%d", 528, exc_info=True)
         return None
 
     def get_tool_risk(self, name: str, args: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
@@ -572,10 +575,10 @@ class ToolExecutor:
         """
         names = set(self.custom_tool_executors) | set(self.skill_tool_executors)
         try:
-            from logicore.tools.registry import registry as _global_registry
-            names |= set(_global_registry.tool_names)
+            from logicore.tools.registry import builtin_tool_names
+            names |= set(builtin_tool_names())
         except Exception:
-            pass
+            logger.debug("Ignored exception in logicore/agent/tool_executor.py:%d", 581, exc_info=True)
         for manager in self.mcp_managers:
             if hasattr(manager, "server_tools_map"):
                 names |= set(manager.server_tools_map.keys())

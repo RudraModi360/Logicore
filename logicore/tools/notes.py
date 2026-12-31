@@ -49,7 +49,9 @@ class NotesTool(BaseTool):
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "user_data", "notes"
         )
-        os.makedirs(self.notes_dir, exist_ok=True)
+        # No makedirs here: constructing the tool (e.g. while building a
+        # ToolRegistry) must not write to disk. The directory is created
+        # lazily by _save_notes() on the first mutating run.
         self.notes_file = os.path.join(self.notes_dir, "notes.json")
         self._load_notes()
     
@@ -61,6 +63,7 @@ class NotesTool(BaseTool):
             self.notes = {"next_id": 1, "items": []}
     
     def _save_notes(self):
+        os.makedirs(self.notes_dir, exist_ok=True)
         with open(self.notes_file, 'w', encoding='utf-8') as f:
             json.dump(self.notes, f, indent=2, default=str)
     

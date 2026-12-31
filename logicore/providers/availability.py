@@ -506,7 +506,7 @@ class ModelAvailabilityService:
             try:
                 await self._health_check_task
             except asyncio.CancelledError:
-                pass
+                logger.debug("Ignored exception in logicore/providers/availability.py:%d", 509, exc_info=True)
             self._health_check_task = None
     
     async def _health_check_loop(self) -> None:

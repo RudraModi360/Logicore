@@ -1,6 +1,8 @@
 """
 Ollama gateway for local models via the ollama SDK.
 """
+import logging
+logger = logging.getLogger(__name__)
 
 from typing import List, Dict, Any, Optional
 import asyncio
@@ -251,7 +253,7 @@ class OllamaGateway(ProviderGateway):
                     from logicore.runtime.context.token_estimator import get_model_context_window
                     ctx = get_model_context_window(self.model_name, self.provider)
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception in logicore/gateway/ollama_gateway.py:%d", 254, exc_info=True)
             if ctx:
                 options["num_ctx"] = int(ctx)
             if options:
@@ -387,7 +389,7 @@ class OllamaGateway(ProviderGateway):
                 try:
                     loop.call_soon_threadsafe(item_queue.put_nowait, item)
                 except RuntimeError:
-                    pass  # The consumer's loop has already closed.
+                    logger.debug("Ignored exception in logicore/gateway/ollama_gateway.py:%d", 390, exc_info=True)  # The consumer's loop has already closed.
         
         # Get configuration options
         treat_thinking_as_content = getattr(self, "treat_thinking_as_content", False)
@@ -419,7 +421,7 @@ class OllamaGateway(ProviderGateway):
                         from logicore.runtime.context.token_estimator import get_model_context_window
                         ctx = get_model_context_window(self.model_name, self.provider)
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/gateway/ollama_gateway.py:%d", 422, exc_info=True)
                 if ctx:
                     options["num_ctx"] = int(ctx)
                 if options:
@@ -508,7 +510,7 @@ class OllamaGateway(ProviderGateway):
                     try:
                         close()
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception in logicore/gateway/ollama_gateway.py:%d", 511, exc_info=True)
                 enqueue(None)
 
         import concurrent.futures

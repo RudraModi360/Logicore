@@ -8,14 +8,7 @@ from logicore.agent.session import AgentSession
 from logicore.tools import DANGEROUS_TOOLS, APPROVAL_REQUIRED_TOOLS
 import logging
 
-try:
-    from logicore.mcp.client import MCPClientManager
-except ImportError:
-    # Fallback if running from different context
-    import sys
-    import os
-    sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from logicore.mcp.client import MCPClientManager
+from logicore.mcp.client import MCPClientManager
 
 logger = logging.getLogger(__name__)
 
@@ -81,118 +74,35 @@ class MCPAgent(Agent):
     def __init__(
         self,
         provider: Union[LLMProvider, str] = "ollama",
-        model: str = None,
-        api_key: str = None,
-        endpoint: str = None,
-        system_prompt: str = None,
-        tools: list = None,
-        debug: bool = False,
-        telemetry: bool = False,
+        model: Optional[str] = None,
+        api_key: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        system_prompt: Optional[str] = None,
         max_iterations: int = 40,
-        session_timeout: int = 3600,  # 1 hour default
-        mcp_config_path: str = None,
-        mcp_config: Dict[str, Any] = None,
-        deferred_tools: bool = False,
-        tool_threshold: int = 15,  # Auto-enable deferred mode if tools exceed this
-        skills: list = None,
-        workspace_root: str = None,
-        tool_preset: str = None,
-        storage=None,
         model_config: Optional[Dict[str, Any]] = None,
-        context_policy: Optional[Dict[str, Any]] = None,
-        context_profile: Optional[str] = None,
-        context_services: Optional[Dict[str, Any]] = None,
-        context_mode: Optional[str] = None,
-        vision: str = "auto",
-        vision_model: Optional[Union[LLMProvider, str]] = None,
-        reasoning_level: str = "medium",
-        save_transcripts: bool = False,
-        custom_instructions: str = "",
-        skill_roots: Optional[List[str]] = None,
+        *,
+        session_timeout: int = 3600,
+        mcp_config_path: Optional[str] = None,
+        mcp_config: Optional[Dict[str, Any]] = None,
+        deferred_tools: bool = False,
+        tool_threshold: int = 15,
     ):
+        """Initialize MCPAgent with minimal core args + MCP-specific config.
+
+        Chain fluent ``configure_*()`` and ``.use()`` methods for telemetry,
+        permissions, tool presets, skills, context, storage, or memory.
         """
-        Initialize MCPAgent.
-        
-        Args:
-            provider: LLM provider (instance or string: "ollama", "groq", "gemini", "azure", "openai")
-            model: Model name
-            api_key: API key for cloud providers
-            endpoint: Custom endpoint (for Azure, etc.)
-            system_prompt: System prompt for the agent
-            tools: Custom tools to load alongside MCP tools
-            debug: Enable debug logging
-            telemetry: Enable telemetry tracking
-            max_iterations: Max tool execution iterations per chat
-            session_timeout: Session timeout in seconds
-            mcp_config_path: Path to MCP config file
-            mcp_config: MCP config dict (alternative to file)
-            deferred_tools: Enable deferred tool loading (dynamic discovery)
-            tool_threshold: Auto-enable deferred mode if tool count exceeds this
-            skills: List of skill names or Skill objects to load
-            workspace_root: Root directory for workspace skill discovery
-            tool_preset: Tool preset to use ("lightweight", "minimal", "webdev", "smart", "copilot", "full")
-                         If None, loads all default tools (tools=True).
-        """
-        # Initialize base Agent with tool_preset or tools
-        # MCPAgent: all tools + MCP, NO skills by default
-        effective_skills = skills if skills is not None else []
-        if tool_preset:
-            # Use preset instead of loading all tools
-            super().__init__(
-                provider=provider,
-                model=model,
-                api_key=api_key,
-                endpoint=endpoint,
-                system_prompt=system_prompt,
-                role="mcp",
-                debug=debug,
-                telemetry=telemetry,
-                max_iterations=max_iterations,
-                tools=tools,
-                tool_preset=tool_preset,
-                skills=effective_skills,
-                workspace_root=workspace_root,
-                storage=storage,
-                model_config=model_config,
-                context_policy=context_policy,
-                context_profile=context_profile,
-                context_services=context_services,
-                context_mode=context_mode,
-                vision=vision,
-                vision_model=vision_model,
-                reasoning_level=reasoning_level,
-                save_transcripts=save_transcripts,
-                custom_instructions=custom_instructions,
-                skill_roots=skill_roots,
-            )
-        else:
-            # Default: load all tools
-            super().__init__(
-                provider=provider,
-                model=model,
-                api_key=api_key,
-                endpoint=endpoint,
-                system_prompt=system_prompt,
-                role="mcp",
-                debug=debug,
-                telemetry=telemetry,
-                max_iterations=max_iterations,
-                tools=tools if tools is not None else True,  # Load default tools if no custom tools
-                skills=effective_skills,
-                workspace_root=workspace_root,
-                storage=storage,
-                model_config=model_config,
-                context_policy=context_policy,
-                context_profile=context_profile,
-                context_services=context_services,
-                context_mode=context_mode,
-                vision=vision,
-                vision_model=vision_model,
-                reasoning_level=reasoning_level,
-                save_transcripts=save_transcripts,
-                custom_instructions=custom_instructions,
-                skill_roots=skill_roots,
-            )
+        super().__init__(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            endpoint=endpoint,
+            system_prompt=system_prompt,
+            max_iterations=max_iterations,
+            model_config=model_config,
+        )
+        self.configure_prompt(role="mcp", system_prompt=system_prompt)
+        self.configure_tools(tools=None, skills=[])
         
         # MCP-specific configuration
         self.session_timeout = session_timeout

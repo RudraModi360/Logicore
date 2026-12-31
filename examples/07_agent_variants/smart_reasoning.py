@@ -20,7 +20,6 @@ async def run(provider: str, model: str):
     agent = SmartAgent(
         provider=provider,
         model=model,
-        debug=False,
     )
 
     status = agent.status()

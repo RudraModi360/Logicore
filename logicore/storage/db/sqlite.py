@@ -6,6 +6,8 @@ Schema versioned via schema_version table for future migrations.
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import json
 import sqlite3
@@ -149,7 +151,7 @@ class SqliteBackend(DatabaseBackend):
                             f"ALTER TABLE session_telemetry ADD COLUMN {col} {col_type} DEFAULT {default}"
                         )
                     except sqlite3.OperationalError:
-                        pass
+                        logger.debug("Ignored exception in logicore/storage/db/sqlite.py:%d", 152, exc_info=True)
                 cursor.execute(
                     "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
                     (2,),

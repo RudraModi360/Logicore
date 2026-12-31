@@ -14,7 +14,7 @@ async def main():
     )
     await memory.start()
 
-    agent = BasicAgent(provider="ollama", model="gpt-oss:20b-cloud", debug=False)
+    agent = BasicAgent(provider="ollama", model="gpt-oss:20b-cloud")
     on_event = make_console_stream_handler()
 
     print("SmartAgent with memory ready. Type 'quit' to exit.\n")

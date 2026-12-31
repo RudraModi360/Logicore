@@ -6,6 +6,8 @@ uniformly across macOS, Linux, and Windows.
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import os
 import re
@@ -321,7 +323,7 @@ def _temp_prefixes() -> Tuple[str, ...]:
         if td not in prefixes:
             prefixes.append(td)
     except Exception:
-        pass
+        logger.debug("Ignored exception in logicore/agent/shell_classifier.py:%d", 324, exc_info=True)
     return tuple(prefixes)
 
 

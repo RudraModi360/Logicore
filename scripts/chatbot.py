@@ -305,45 +305,38 @@ class Chatbot:
         common_kwargs = {
             "provider": llm,
             "model": self.model_name,
-            "debug": True,
-            "telemetry": True,
             "max_iterations": 100,
         }
 
         if agent_class_name == "SmartAgent":
-            agent = SmartAgent(**common_kwargs)
+            agent = SmartAgent(**common_kwargs).configure_telemetry(telemetry=True, debug=True)
         elif agent_class_name == "BasicAgent":
             agent = BasicAgent(
                 name="TestBot",
                 description="A test agent for validation",
                 provider=llm,
                 model=self.model_name,
-                debug=True,
-                telemetry=True,
                 max_iterations=100,
-            )
+            ).configure_telemetry(telemetry=True, debug=True)
         elif agent_class_name == "CopilotAgent":
             agent = CopilotAgent(
                 provider=llm,
                 model=self.model_name,
-                debug=True,
-                telemetry=True,
-            )
+            ).configure_telemetry(telemetry=True, debug=True)
         elif agent_class_name == "MCPAgent":
             agent = MCPAgent(
                 provider=llm,
                 model=self.model_name,
-                debug=True,
-                telemetry=True,
-            )
+            ).configure_telemetry(telemetry=True, debug=True)
         elif agent_class_name == "Agent":
-            agent = Agent(
-                provider=llm,
-                model=self.model_name,
-                debug=True,
-                telemetry=True,
-                tools=True,
-                max_iterations=100,
+            agent = (
+                Agent(
+                    provider=llm,
+                    model=self.model_name,
+                    max_iterations=100,
+                )
+                .configure_telemetry(telemetry=True, debug=True)
+                .configure_tools()
             )
         else:
             raise ValueError(f"Unknown agent class: {agent_class_name}")
@@ -845,62 +838,87 @@ class Chatbot:
         return f"Registered custom tool: {tool_name}"
 
     def _add_custom_tool_from_file(self, filepath: str) -> str:
-        """Load all functions from a .py file as custom tools."""
-        if not os.path.isfile(filepath):
-            return f"File not found: {filepath}"
-        spec = importlib.util.spec_from_file_location("_custom_module", filepath)
+        """Load module-defined functions from an explicitly approved .py file."""
+        import inspect
+
+        resolved = os.path.realpath(filepath)
+        if not os.path.isfile(resolved) or not resolved.endswith(".py"):
+            return f"Invalid Python tool file: {filepath}"
+
+        # Require explicit user confirmation before executing arbitrary local code.
+        if os.environ.get("LOGICORE_ALLOW_DYNAMIC_TOOL_FILES") != "1":
+            try:
+                answer = input(f"Execute and load tools from '{resolved}'? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                return "Cancelled loading tool file."
+            if answer not in ("y", "yes"):
+                return "Cancelled loading tool file."
+
+        module_name = f"_logicore_custom_tool_{abs(hash(resolved))}"
+        spec = importlib.util.spec_from_file_location(module_name, resolved)
+        if spec is None or spec.loader is None:
+            return f"Could not create module spec for: {resolved}"
         module = importlib.util.module_from_spec(spec)
         try:
             spec.loader.exec_module(module)
         except Exception as e:
             return f"Failed to load module: {e}"
 
+        # Only register functions defined directly in this file (never imports/classes).
+        candidates = []
+        for attr_name, obj in vars(module).items():
+            if attr_name.startswith("_"):
+                continue
+            if inspect.isfunction(obj) and getattr(obj, "__module__", None) == module_name:
+                candidates.append((attr_name, obj))
+        # Prefer explicitly @tool-marked functions when any exist in the module.
+        marked = [(n, o) for n, o in candidates if hasattr(o, "_tool_schema") or getattr(o, "_is_tool", False)]
+        if marked:
+            candidates = marked
+
         loaded = []
         target = getattr(self.agent, "_agent", self.agent)
-        for attr_name in dir(module):
-            obj = getattr(module, attr_name)
-            if callable(obj) and not attr_name.startswith("_"):
-                if hasattr(target, "register_tool_from_function"):
-                    try:
-                        target.register_tool_from_function(obj)
-                        loaded.append(attr_name)
-                    except Exception:
-                        pass
-                elif hasattr(target, "internal_tools"):
-                    import inspect
-                    from typing import get_type_hints
-                    name = obj.__name__
-                    sig = inspect.signature(obj)
-                    type_hints = get_type_hints(obj)
-                    properties = {}
-                    required = []
-                    for pname, param in sig.parameters.items():
-                        if pname == "self":
-                            continue
-                        pt = type_hints.get(pname, str)
-                        jt = "string"
-                        if pt == int: jt = "integer"
-                        elif pt == float: jt = "number"
-                        elif pt == bool: jt = "boolean"
-                        properties[pname] = {"type": jt, "description": f"The {pname.replace('_', ' ')} value"}
-                        if param.default == inspect.Parameter.empty:
-                            required.append(pname)
-                    schema = {
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "description": (obj.__doc__ or f"Execute {name}").strip(),
-                            "parameters": {"type": "object", "properties": properties, "required": required}
-                        }
+        for attr_name, obj in candidates:
+            if hasattr(target, "register_tool_from_function"):
+                try:
+                    target.register_tool_from_function(obj)
+                    loaded.append(attr_name)
+                except Exception as exc:
+                    print(f"Skipping {attr_name}: {exc}")
+            elif hasattr(target, "internal_tools"):
+                from typing import get_type_hints
+                name = obj.__name__
+                sig = inspect.signature(obj)
+                type_hints = get_type_hints(obj)
+                properties = {}
+                required = []
+                for pname, param in sig.parameters.items():
+                    if pname == "self":
+                        continue
+                    pt = type_hints.get(pname, str)
+                    jt = "string"
+                    if pt == int: jt = "integer"
+                    elif pt == float: jt = "number"
+                    elif pt == bool: jt = "boolean"
+                    properties[pname] = {"type": jt, "description": f"The {pname.replace('_', ' ')} value"}
+                    if param.default == inspect.Parameter.empty:
+                        required.append(pname)
+                schema = {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": (obj.__doc__ or f"Execute {name}").strip(),
+                        "parameters": {"type": "object", "properties": properties, "required": required}
                     }
-                    target.internal_tools.append(schema)
-                    target.custom_tool_executors[name] = obj
-                    target.supports_tools = True
-                    loaded.append(name)
+                }
+                target.internal_tools.append(schema)
+                target.custom_tool_executors[name] = obj
+                target.supports_tools = True
+                loaded.append(name)
         if loaded and hasattr(target, "_rebuild_system_prompt_with_tools"):
             target._rebuild_system_prompt_with_tools()
         self.custom_tools.extend([{"schema": {"type": "function", "function": {"name": n}}, "executor": None} for n in loaded])
-        return f"Loaded {len(loaded)} tool(s) from {filepath}: {', '.join(loaded)}" if loaded else "No callable functions found in file."
+        return f"Loaded {len(loaded)} tool(s) from {resolved}: {', '.join(loaded)}" if loaded else "No module-defined tool functions found in file."
 
     # --- MCP Management ---
 

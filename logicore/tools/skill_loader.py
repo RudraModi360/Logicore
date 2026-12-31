@@ -7,6 +7,8 @@ artifact files in ``meta``. Never hardcodes document-specific wording.
 """
 
 from __future__ import annotations
+import logging
+logger = logging.getLogger(__name__)
 
 import os
 from pathlib import Path
@@ -127,7 +129,7 @@ class LoadSkillTool(BaseTool):
                         elif ep.is_file() and not ep.is_symlink():
                             return ep
             except Exception:
-                pass
+                logger.debug("Ignored exception in logicore/tools/skill_loader.py:%d", 130, exc_info=True)
         return None
 
     @staticmethod
