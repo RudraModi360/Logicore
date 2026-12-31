@@ -3,8 +3,9 @@
 This guide takes you from installation to running a configured, streaming, persistent Logicore agent in minutes.
 
 > **New here or want a visual walkthrough?**
-> - **Full Demo (4K MP4):** [Logicore V3 Demo Video](./assets/animations/logicore-v3-rag-showcase-4k.mp4)
-> - **Context Engine & Pipeline Explained (Beginner to Intermediate):** If you want to understand how the 3-plane context engine and maintenance pipeline work under the hood, visit the [Context Engine & Persistent Memory guide](./context-and-memory/README.md#architecture--visual-walkthrough), which includes the [Context Engine 4K Walkthrough (MP4)](./assets/animations/logicore-context-engine-4k.mp4).
+> - **Full Demo:** [Watch Logicore V3 Demo on YouTube](https://youtu.be/HTziZbTYw-k)
+> - **Context Engine & Pipeline Explained (Beginner to Intermediate):** [Watch on YouTube](https://youtu.be/vN-L9lY5AM4) or visit the [Context Engine & Persistent Memory guide](./context-and-memory/README.md#architecture--visual-walkthrough).
+> - **Persistent Memory v2 Explained:** [Watch on YouTube](https://youtu.be/y3Kpjww_lgo) or visit the [Persistent Memory v2 guide](./context-and-memory/persistent-memory-v2.md).
 
 ## 1. Installation
 
@@ -221,6 +222,6 @@ See [Streaming, Hooks & Telemetry](runtime/README.md) (and [Streaming & SSE](run
 - [Agents, Variants & Plugins](agents/README.md) — Learn how `Agent`, pre-built variants, sessions, and custom plugins work.
 - [Providers & Gateways](providers/README.md) — Connect Ollama, OpenAI, Gemini, Groq, Azure, or any OpenAI-compatible server.
 - [Storage (SQLite & Cloud)](storage/README.md) — Persist sessions, execution logs, and media locally or in your cloud DB.
-- [Context Engine & Persistent Memory](context-and-memory/README.md#architecture--visual-walkthrough) — Configure 3-plane context budgets, opt-in cross-session memory, and watch the Context Engine & Pipeline 4K explanation video.
+- [Context Engine & Persistent Memory](context-and-memory/README.md#architecture--visual-walkthrough) — Configure 3-plane context budgets, opt-in cross-session memory, and watch the [Context Engine](https://youtu.be/vN-L9lY5AM4) and [Persistent Memory v2](https://youtu.be/y3Kpjww_lgo) walkthrough videos.
 - [Tools, Approvals & Parallelism](tools/README.md) — Use built-in presets, author custom tools, and configure permissions & parallel execution.
 - [Model Context Protocol (MCP)](mcp/README.md) — Connect external MCP servers and deferred tool discovery.

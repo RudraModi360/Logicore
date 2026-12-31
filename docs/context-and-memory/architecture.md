@@ -11,7 +11,7 @@ Logicore V3 divides memory into two decoupled systems that coordinate through a 
 
 ![Context Engine Architecture](../assets/context-engine-architecture.gif)
 
-> **Video Walkthrough:** Prefer a visual tour before reading the code? Watch the **[Logicore Context Engine & Pipeline 4K Walkthrough (MP4)](../assets/animations/logicore-context-engine-4k.mp4)** (and the full **[Logicore V3 Demo 4K (MP4)](../assets/animations/logicore-v3-rag-showcase-4k.mp4)**).
+> **Video Walkthroughs:** Prefer a visual tour before reading the code? Watch the **[Context Engine & Pipeline Walkthrough](https://youtu.be/vN-L9lY5AM4)**, **[Persistent Memory v2 Walkthrough](https://youtu.be/y3Kpjww_lgo)**, and the **[Logicore V3 Full Demo](https://youtu.be/HTziZbTYw-k)** on YouTube.
 
 Every turn executes through `ContextEngineAdapter` (`logicore/runtime/context/compat.py`), which defaults to `mode="experiment"` and lazily delegates to `ExperimentContextAdapter` and the 3-plane `ContextManager`:
 
