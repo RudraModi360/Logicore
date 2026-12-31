@@ -4,6 +4,14 @@ Persistent Memory v2 (`logicore/memory/`) is an opt-in `AgentPlugin` providing p
 
 > **Deep-Dive Reference**: For storage directory internals and design rationale, see [Persistent Memory v2 Architecture Reference](../persistent-memory-v2-architecture.md).
 
+<p align="center">
+    <a href="https://youtu.be/y3Kpjww_lgo">
+        <img src="https://img.youtube.com/vi/y3Kpjww_lgo/maxresdefault.jpg" alt="Watch the Persistent Memory v2 Walkthrough on YouTube" width="720" />
+    </a>
+    <br />
+    <sub>▶ <a href="https://youtu.be/y3Kpjww_lgo"><strong>Watch the Persistent Memory v2 Walkthrough on YouTube</strong></a></sub>
+</p>
+
 ## Installation
 
 Persistent Memory v2 is included in the core Logicore package. Install the provider SDK you intend to use for the background `worker_provider` (defaults to `"ollama"`):

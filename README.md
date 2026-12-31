@@ -8,8 +8,17 @@
 
 ## Demo & Video Walkthroughs
 
-- **Full Demo (4K MP4):** [Watch the Logicore V3 Demo Video](./docs/assets/animations/logicore-v3-rag-showcase-4k.mp4) — end-to-end showcase of Logicore V3 in action.
-- **Context Engine & Pipeline Walkthrough (4K MP4):** New to Logicore or want to understand how the 3-plane context engine and compaction pipeline work? See the **[Context Engine & Persistent Memory Visual Walkthrough](./docs/context-and-memory/README.md#architecture--visual-walkthrough)** or open [logicore-context-engine-4k.mp4](./docs/assets/animations/logicore-context-engine-4k.mp4) directly.
+<p align="center">
+    <a href="https://youtu.be/HTziZbTYw-k">
+        <img src="https://img.youtube.com/vi/HTziZbTYw-k/maxresdefault.jpg" alt="Watch the Logicore V3 Demo on YouTube" width="720" />
+    </a>
+    <br />
+    <sub>▶ <a href="https://youtu.be/HTziZbTYw-k"><strong>Watch the Logicore V3 Demo on YouTube</strong></a></sub>
+</p>
+
+New to Logicore or want a deeper visual explanation of how the internals work? Watch the dedicated walkthroughs:
+- **Context Engine & Pipeline Walkthrough:** [Watch on YouTube](https://youtu.be/vN-L9lY5AM4) · [Architecture & Guide](./docs/context-and-memory/README.md#architecture--visual-walkthrough)
+- **Persistent Memory v2 Walkthrough:** [Watch on YouTube](https://youtu.be/y3Kpjww_lgo) · [Persistent Memory v2 Guide](./docs/context-and-memory/persistent-memory-v2.md)
 
 ## Why Logicore
 
