@@ -6,6 +6,11 @@
     <strong>Modular, multi-provider Python framework for AI agents</strong>
 </p>
 
+## Demo & Video Walkthroughs
+
+- **Full Demo (4K MP4):** [Watch the Logicore V3 Demo Video](./docs/assets/animations/logicore-v3-rag-showcase-4k.mp4) — end-to-end showcase of Logicore V3 in action.
+- **Context Engine & Pipeline Walkthrough (4K MP4):** New to Logicore or want to understand how the 3-plane context engine and compaction pipeline work? See the **[Context Engine & Persistent Memory Visual Walkthrough](./docs/context-and-memory/README.md#architecture--visual-walkthrough)** or open [logicore-context-engine-4k.mp4](./docs/assets/animations/logicore-context-engine-4k.mp4) directly.
+
 ## Why Logicore
 
 Logicore lets you build an AI agent **once** and run it across multiple LLM providers and OpenAI-compatible endpoints without rewriting agent logic.

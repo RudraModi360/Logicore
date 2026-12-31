@@ -16,13 +16,11 @@ Logicore V3 separates **in-session context management** from **cross-session lon
 
 ## Architecture & Visual Walkthrough
 
-![Context Engine Pipeline Journey](../assets/animations/context-engine-journey.gif)
+![Context Engine Architecture](../assets/context-engine-architecture.gif)
 
-Watch the full animated Context Engine pipeline walkthroughs:
-- **[Context Engine Journey (MP4)](../assets/animations/context-engine-journey.mp4)** — End-to-end turn flow through the 3 planes and maintenance strategies.
-- **[Context Engine Showcase (MP4)](../assets/animations/context-engine-showcase.mp4)** — Feature showcase highlighting compaction, spill stubs, and calibration.
-- **[Context Engine Blueprint 4K (MP4)](../assets/animations/context-engine-blueprint-4k.mp4)** — High-resolution architectural blueprint walkthrough.
-- **[Logicore Context Engine 4K (MP4)](../assets/animations/logicore-context-engine-4k.mp4)** — Full 4K overview of the Logicore context pipeline.
+Watch the video walkthroughs (great for beginners and intermediate users learning how the 3-plane Context Engine and compaction pipeline work):
+- **[Logicore Context Engine & Pipeline 4K (MP4)](../assets/animations/logicore-context-engine-4k.mp4)** — Full 4K walkthrough of the 3-plane Context Engine, deduplication, staleness detection, spill-to-disk clearing, compaction, and live token calibration.
+- **[Logicore V3 Demo Showcase 4K (MP4)](../assets/animations/logicore-v3-rag-showcase-4k.mp4)** — End-to-end Logicore V3 demo video.
 
 - **[Context & Memory Architecture](./architecture.md)** — End-to-end data flow covering the 3-plane Context Engine (`FileTracker`, `WorkingState`, `SessionStore`), the 6 pluggable maintenance strategies, the compaction piggyback callback into Persistent Memory v2, KV-cache prefix stability, and the background daemon worker lifecycle.
 - **[Persistent Memory v2 Deep-Dive Reference](../persistent-memory-v2-architecture.md)** — Extended design notes and storage layout reference for Persistent Memory v2.
