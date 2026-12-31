@@ -9,15 +9,11 @@
 ## Demo & Video Walkthroughs
 
 <p align="center">
-    <a href="./docs/assets/animations/logicore-v3-rag-showcase-4k.mp4">
-        <img src="./docs/assets/animations/logicore-v3-hero.gif" alt="Watch the Logicore V3 Demo Video (4K MP4)" width="720" />
-    </a>
-    <br />
-    <sub>▶ <a href="./docs/assets/animations/logicore-v3-rag-showcase-4k.mp4"><strong>Click to watch the full Logicore V3 Demo Video (4K MP4)</strong></a></sub>
+    <img src="./docs/assets/animations/logicore-v3-hero.gif" alt="Logicore V3 Demo Preview" width="720" />
 </p>
 
-- **Full Demo (4K MP4):** [Watch the Logicore V3 Demo Video](./docs/assets/animations/logicore-v3-rag-showcase-4k.mp4) — end-to-end showcase of Logicore V3 in action.
-- **Context Engine & Pipeline Walkthrough (4K MP4):** New to Logicore or want to understand how the 3-plane context engine and compaction pipeline work? See the **[Context Engine & Persistent Memory Visual Walkthrough](./docs/context-and-memory/README.md#architecture--visual-walkthrough)** or open [logicore-context-engine-4k.mp4](./docs/assets/animations/logicore-context-engine-4k.mp4) directly.
+- **Context Engine & Pipeline Walkthrough:** New to Logicore or want to understand how the 3-plane context engine and compaction pipeline work? See the **[Context Engine & Persistent Memory Visual Walkthrough](./docs/context-and-memory/README.md#architecture--visual-walkthrough)**.
+- **Full 4K MP4 downloads:** [Logicore V3 Demo (`logicore-v3-rag-showcase-4k.mp4`)](./docs/assets/animations/logicore-v3-rag-showcase-4k.mp4) · [Context Engine Pipeline (`logicore-context-engine-4k.mp4`)](./docs/assets/animations/logicore-context-engine-4k.mp4).
 
 ## Why Logicore
 

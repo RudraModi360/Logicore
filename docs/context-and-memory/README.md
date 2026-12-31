@@ -17,16 +17,12 @@ Logicore V3 separates **in-session context management** from **cross-session lon
 ## Architecture & Visual Walkthrough
 
 <p align="center">
-    <a href="../assets/animations/logicore-context-engine-4k.mp4">
-        <img src="../assets/context-engine-architecture.gif" alt="Watch the Context Engine & Pipeline 4K Walkthrough (MP4)" width="720" />
-    </a>
-    <br />
-    <sub>▶ <a href="../assets/animations/logicore-context-engine-4k.mp4"><strong>Click to watch the Context Engine &amp; Pipeline 4K Walkthrough (MP4)</strong></a></sub>
+    <img src="../assets/context-engine-architecture.gif" alt="Logicore Context Engine & Pipeline Preview" width="720" />
 </p>
 
-Watch the video walkthroughs (great for beginners and intermediate users learning how the 3-plane Context Engine and compaction pipeline work):
-- **[Logicore Context Engine & Pipeline 4K (MP4)](../assets/animations/logicore-context-engine-4k.mp4)** — Full 4K walkthrough of the 3-plane Context Engine, deduplication, staleness detection, spill-to-disk clearing, compaction, and live token calibration.
-- **[Logicore V3 Demo Showcase 4K (MP4)](../assets/animations/logicore-v3-rag-showcase-4k.mp4)** — End-to-end Logicore V3 demo video.
+The animated preview above plays automatically inline. For the full high-resolution walkthroughs (great for beginners and intermediate users learning how the 3-plane Context Engine and compaction pipeline work):
+- **[Logicore Context Engine & Pipeline 4K (MP4 download)](../assets/animations/logicore-context-engine-4k.mp4)** — Full 4K walkthrough of the 3-plane Context Engine, deduplication, staleness detection, spill-to-disk clearing, compaction, and live token calibration.
+- **[Logicore V3 Demo Showcase 4K (MP4 download)](../assets/animations/logicore-v3-rag-showcase-4k.mp4)** — End-to-end Logicore V3 demo video.
 
 - **[Context & Memory Architecture](./architecture.md)** — End-to-end data flow covering the 3-plane Context Engine (`FileTracker`, `WorkingState`, `SessionStore`), the 6 pluggable maintenance strategies, the compaction piggyback callback into Persistent Memory v2, KV-cache prefix stability, and the background daemon worker lifecycle.
 - **[Persistent Memory v2 Deep-Dive Reference](../persistent-memory-v2-architecture.md)** — Extended design notes and storage layout reference for Persistent Memory v2.
