@@ -209,10 +209,12 @@ class TestEnvInGitignore:
 class TestDirectoryStructure:
     REQUIRED_DIRS = [
         "test_cases/security",
-        "test_cases/dead_code",
-        "test_cases/production_readiness",
-        "test_cases/validation",
+        "test_cases/hygiene",
+        "test_cases/readiness",
+        "test_cases/regressions",
         "test_cases/integration",
+        "test_cases/memory",
+        "test_cases/live",
     ]
 
     @pytest.mark.parametrize("rel_dir", REQUIRED_DIRS)

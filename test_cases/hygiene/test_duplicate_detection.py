@@ -9,7 +9,7 @@ Enhanced scanner with:
 - Duplicate class structure detection
 - Relative import resolution
 
-Run with: pytest test_cases/dead_code/test_duplicate_detection.py -v
+Run with: pytest test_cases/hygiene/test_duplicate_detection.py -v
 """
 
 import ast
