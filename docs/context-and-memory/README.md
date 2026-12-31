@@ -16,7 +16,13 @@ Logicore V3 separates **in-session context management** from **cross-session lon
 
 ## Architecture & Visual Walkthrough
 
-![Context Engine Architecture](../assets/context-engine-architecture.gif)
+<p align="center">
+    <a href="../assets/animations/logicore-context-engine-4k.mp4">
+        <img src="../assets/context-engine-architecture.gif" alt="Watch the Context Engine & Pipeline 4K Walkthrough (MP4)" width="720" />
+    </a>
+    <br />
+    <sub>▶ <a href="../assets/animations/logicore-context-engine-4k.mp4"><strong>Click to watch the Context Engine &amp; Pipeline 4K Walkthrough (MP4)</strong></a></sub>
+</p>
 
 Watch the video walkthroughs (great for beginners and intermediate users learning how the 3-plane Context Engine and compaction pipeline work):
 - **[Logicore Context Engine & Pipeline 4K (MP4)](../assets/animations/logicore-context-engine-4k.mp4)** — Full 4K walkthrough of the 3-plane Context Engine, deduplication, staleness detection, spill-to-disk clearing, compaction, and live token calibration.
