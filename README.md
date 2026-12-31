@@ -1,5 +1,5 @@
 <p align="center">
-    <img src="./Poster_logicore.png" alt="Logicore v3 Hero Poster" width="100%" style="max-width:960px; height:auto;" />
+    <img src="./Poster_logicore.png" alt="Logicore v3 Hero Poster" width="640" />
 </p>
 
 <p align="center">
