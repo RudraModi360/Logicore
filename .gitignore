@@ -106,3 +106,4 @@ traces/
 prompts/
 # Experiment context transcripts/debug (workspace-local)
 context_experiment/
+*ncert*

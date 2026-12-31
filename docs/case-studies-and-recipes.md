@@ -76,7 +76,7 @@ def portfolio_calc(principal: float, annual_rate: float, years: int) -> dict:
 Pair `role="minimal"` (~160 tokens) with a `pedagogy-rubric` skill ("Give a hint before revealing the answer") and a `generate_quiz(topic, difficulty)` tool.
 
 - **Positive**: loads rubric, generates a medium quiz question, gives a Socratic hint.
-- **Negative**: when the model tries `difficulty="extreme"`, the tool returns valid options (`easy`, `medium`, `hard`) and the agent self-corrects on the next step (covered in [test_p4_complex_user.py](../test_cases/p4/test_p4_complex_user.py)).
+- **Negative**: when the model tries `difficulty="extreme"`, the tool returns valid options (`easy`, `medium`, `hard`) and the agent self-corrects on the next step (covered in `test_cases/p4/test_p4_complex_user.py`).
 
 ---
 
@@ -127,7 +127,7 @@ Uses `update_plan`, `mark_milestone`, `save_note`, `search_history`, and `read_h
 | Suite | Scope | Result |
 |---|---|---|
 | `test_cases/p0/`–`p5/` + `context/` + `providers/` + `tools/` + `TestSQLInjection` + `TestRuntimeConfig` + `TestConfigPrompts` | Full offline regression + unit + security + variant handover checks | **All passing** (see merge plan §7 for exact run logs) |
-| [test_p2_live_providers.py](../test_cases/p2/test_p2_live_providers.py) | 3-modality vision + `view_image` + hybrid routing | 4/4 live providers passed (Azure, Gemini, Groq+Gemini, Ollama) |
-| [test_p3_live_providers.py](../test_cases/p3/test_p3_live_providers.py) | Parallel multi-file read + write + verify without loops | Azure, Gemini, Ollama passed; Groq passed with lean prompt |
-| [test_p4_live_providers.py](../test_cases/p4/test_p4_live_providers.py) | Lean default prompt on Groq + RAG + Financial Advisor + News/Educator | **4/4 passed in 33.24s** |
-| [test_p5_live_providers.py](../test_cases/p5/test_p5_live_providers.py) | All 4 variants × all 4 providers (`BasicAgent`/Groq, `SmartAgent`/Gemini, `CopilotAgent`/Azure, `MCPAgent`/Ollama) | All 4 variants verified live |
+| `test_cases/p2/test_p2_live_providers.py` | 3-modality vision + `view_image` + hybrid routing | 4/4 live providers passed (Azure, Gemini, Groq+Gemini, Ollama) |
+| `test_cases/p3/test_p3_live_providers.py` | Parallel multi-file read + write + verify without loops | Azure, Gemini, Ollama passed; Groq passed with lean prompt |
+| `test_cases/p4/test_p4_live_providers.py` | Lean default prompt on Groq + RAG + Financial Advisor + News/Educator | **4/4 passed in 33.24s** |
+| `test_cases/p5/test_p5_live_providers.py` | All 4 variants × all 4 providers (`BasicAgent`/Groq, `SmartAgent`/Gemini, `CopilotAgent`/Azure, `MCPAgent`/Ollama) | All 4 variants verified live |

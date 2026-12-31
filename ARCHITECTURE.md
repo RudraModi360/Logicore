@@ -29,12 +29,14 @@ prompt = build_modular_prompt(
     model_name="gemini-3.1-flash-lite",
     custom_instructions="Always cite [DOC-X] IDs; say 'not found' when absent.",
 )
-agent = Agent(
-    provider="gemini",
-    model="gemini-3.1-flash-lite",
-    system_prompt=prompt,
-    tools=[kb_retrieve, "load_skill"],
-    skill_roots=["./my_skills"],
+agent = (
+    Agent(
+        provider="gemini",
+        model="gemini-3.1-flash-lite",
+        system_prompt=prompt,
+    )
+    .configure_tools(tools=[kb_retrieve, "load_skill"])
+    .configure_skills(skill_roots=["./my_skills"])
 )
 # In non-interactive scripts/services, explicitly opt in to auto-approval or allow_tools:
 agent.tool_executor.set_auto_approve(True)
@@ -56,15 +58,9 @@ agent.tool_executor.set_auto_approve(True)
 ## 5. Verification Commands
 
 ```bash
-# Full offline regression suite (P0-P4 + P5 + core packages)
-pytest test_cases/p5/ test_cases/p4/ test_cases/p3/ test_cases/p2/ test_cases/p1/ test_cases/p0/ \
-       test_cases/context/ test_cases/providers/ test_cases/tools/ \
-       --ignore=test_cases/p0/test_p0_live_providers.py \
-       --ignore=test_cases/p2/test_p2_live_providers.py \
-       --ignore=test_cases/p3/test_p3_live_providers.py \
-       --ignore=test_cases/p4/test_p4_live_providers.py \
-       --ignore=test_cases/p5/test_p5_live_providers.py -q
+# Full offline regression suite
+pytest test_cases/ -k "not live" -q
 
 # Live multi-provider E2E suite (real API calls across Groq, Gemini, Azure, Ollama)
-LOGICORE_LIVE_TESTS=1 pytest test_cases/p4/test_p4_live_providers.py test_cases/p5/test_p5_live_providers.py -v -s
+LOGICORE_LIVE_TESTS=1 pytest test_cases/live/ -v -s
 ```

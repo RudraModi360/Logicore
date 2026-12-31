@@ -44,7 +44,7 @@ The current codebase already contains most of the required primitives. Implement
 
 ## 3. High-Level System Architecture
 
-![Option B: Complete Read, Write & Dual-Condition Roll-Up](assets/persistent-memory-v2-architecture.png)
+![Persistent Memory v2 Read, Write & Dual-Condition Roll-Up](assets/persistent-memory-v2-architecture.gif)
 
 ```mermaid
 flowchart TB

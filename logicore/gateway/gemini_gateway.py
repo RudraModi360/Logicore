@@ -324,10 +324,21 @@ class GeminiGateway(ProviderGateway):
                 else:
                     resp_dict = tool_content if isinstance(tool_content, dict) else {"result": str(tool_content or "")}
 
-                contents.append(types.Content(
-                    role="tool",
-                    parts=[types.Part.from_function_response(name=name or "unknown_function", response=resp_dict)],
-                ))
+                fn_part = types.Part.from_function_response(
+                    name=name or "unknown_function",
+                    response=resp_dict,
+                )
+                # Gemini requires function_response parts to use role="user" (not "tool").
+                # Merge consecutive function responses into one user Content turn for parallel tool calls.
+                if (
+                    contents
+                    and getattr(contents[-1], "role", None) == "user"
+                    and contents[-1].parts
+                    and all(getattr(p, "function_response", None) is not None for p in contents[-1].parts)
+                ):
+                    contents[-1].parts.append(fn_part)
+                else:
+                    contents.append(types.Content(role="user", parts=[fn_part]))
                 continue
 
             if role == "user" and parts:

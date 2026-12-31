@@ -417,7 +417,10 @@ class OpenAIGateway(ProviderGateway):
         if temperature is not None:
             kwargs["temperature"] = temperature
         if reasoning_effort is not None and str(reasoning_effort).lower() not in ("", "default"):
-            kwargs["reasoning"] = {"effort": reasoning_effort}
+            effort = str(reasoning_effort).lower()
+            if effort == "minimal" and "deepseek" in str(self.model_name or "").lower():
+                effort = "low"
+            kwargs["reasoning"] = {"effort": effort}
 
         _gateway_debug(self, f"responses request: input={len(input_items)}, tools={len(tools) if tools else 0}")
 
@@ -621,7 +624,10 @@ class OpenAIGateway(ProviderGateway):
         if temperature is not None:
             kwargs["temperature"] = temperature
         if reasoning_effort is not None and str(reasoning_effort).lower() not in ("", "default"):
-            kwargs["reasoning"] = {"effort": reasoning_effort}
+            effort = str(reasoning_effort).lower()
+            if effort == "minimal" and "deepseek" in str(self.model_name or "").lower():
+                effort = "low"
+            kwargs["reasoning"] = {"effort": effort}
 
         _gateway_debug(self, f"responses_stream request: input={len(input_items)}, tools={len(tools) if tools else 0}")
 

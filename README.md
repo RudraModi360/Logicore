@@ -1,37 +1,20 @@
 <p align="center">
-    <img src="./logo/readme-hero.png" alt="Logicore Banner" width="420" style="max-width:60%; height:auto;" />
+    <img src="./Poster_logicore.png" alt="Logicore v3 Hero Poster" width="100%" style="max-width:960px; height:auto;" />
 </p>
 
 <p align="center">
-    <a href="https://rudramodi360.github.io/Agentry/"><img src="https://img.shields.io/badge/Docs-Live-blue.svg" alt="Documentation" /></a>
-    <a href="https://discord.gg/Yz8yFzgQ"><img src="https://img.shields.io/badge/Discord-Join-7289DA.svg" alt="Discord" /></a>
-    <a href="https://pypi.org/project/logicore/"><img src="https://img.shields.io/pypi/v/logicore.svg" alt="PyPI" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License" /></a>
+    <strong>Modular, multi-provider Python framework for AI agents</strong>
 </p>
+
+## Why Logicore
+
+Logicore lets you build an AI agent **once** and run it across multiple LLM providers and OpenAI-compatible endpoints without rewriting agent logic.
+
+Every core subsystem is **opt-in and modular** — a bare `Agent()` performs zero disk writes, spawns zero background threads, and loads zero hidden tools until you attach what you need through fluent `configure_*()` calls and `.use()` plugins.
 
 <p align="center">
-    <strong>Enterprise-grade Python framework for building autonomous AI agents</strong><br>
-    Multi-provider support • Native streaming • Persistent memory • Zero vendor lock-in
+    <img src="./docs/assets/logicore-architecture.gif" alt="Logicore V3 Modular Architecture" width="100%" />
 </p>
-
----
-
-## What is Logicore?
-
-Logicore is a unified agentic framework that lets you build AI agents **once** and deploy them across any LLM provider—Ollama, OpenAI, Gemini, Groq, or Azure—without rewriting a single line of code.
-
-### The Problem It Solves
-
-| Challenge | Traditional Approach | Logicore Solution |
-|-----------|----------------------|-------------------|
-| Provider Lock-in | Rewrite for each LLM | Single parameter swap |
-| Tool Complexity | Manual JSON schemas | Auto-generate from Python functions |
-| Token Management | DIY streaming | Native streaming + reasoning extraction |
-| Memory Systems | Custom vector DBs | Built-in persistent memory with RAG |
-| Scheduling | External cron/Celery | Native agent-aware scheduler |
-| Approval Workflows | Custom per-app | Declarative approval system |
-
----
 
 ## Quickstart
 
@@ -41,188 +24,103 @@ Logicore is a unified agentic framework that lets you build AI agents **once** a
 pip install logicore
 ```
 
+Need a specific provider or MCP client? See the install command inside that component's guide below.
+
 ### 2. Run Your First Agent
 
 ```python
 import asyncio
-from logicore import Agent
+from logicore import BasicAgent, tool
 
-def check_weather(location: str) -> str:
-    """Check weather for a location."""
-    return "72°F and sunny" if "seattle" in location.lower() else "65°F cloudy"
+@tool("Check current weather for a city.")
+def check_weather(city: str) -> dict:
+    return {"success": True, "content": f"72°F and sunny in {city}"}
 
 async def main():
-    agent = Agent(
-        provider="ollama",
-        model="qwen3.5:0.8b",
-        role="Weather Assistant",
-        tools=[check_weather]
+    agent = (
+        BasicAgent(
+            name="WeatherBot",
+            description="Answers weather questions using check_weather.",
+            provider="ollama",
+            model="qwen3:8b",
+            tools=[check_weather],
+        )
+        .configure_permissions(allow_tools={"check_weather"})
     )
-    
-    response = await agent.chat("What's the weather in Seattle?")
-    print(response)
+    print(await agent.chat("What's the weather in Seattle?"))
 
 asyncio.run(main())
 ```
 
----
-
-## Key Features
-
-| Feature | Description |
-|---------|-------------|
-| **Multi-Provider** | Switch between Ollama, OpenAI, Gemini, Groq, Azure with zero code changes |
-| **Auto-Tool Generation** | Convert any Python function to an LLM tool automatically |
-| **Native Streaming** | Real-time token updates + hidden reasoning extraction |
-| **Persistent Memory** | Agents remember context across sessions with semantic search |
-| **Cron Scheduler** | Agents can schedule and manage background tasks |
-| **Skills System** | Load domain-specific capabilities (web research, code review, etc.) |
-| **MCP Integration** | Connect to Model Context Protocol servers for extended tools |
-| **Approval System** | Granular control over tool execution with auto-approval APIs |
-| **Execution Hooks** | Intercept any pipeline point without modifying agent code |
-| **Provider Failover** | Automatic health tracking and failover chains |
-
----
-
-## Agent Variants
+### 3. Compose Production Capabilities with `.configure_*()` and `.use()`
 
 ```python
-from logicore import Agent, SmartAgent, CopilotAgent, MCPAgent
+from logicore import Agent
+from logicore.storage import SqliteBackend, LocalMediaBackend, StorageManager
+from logicore.memory import PersistentMemory, PersistentMemoryConfig
 
-# Base Agent - Full control
-agent = Agent(provider="ollama", model="qwen3.5:0.8b")
+storage = StorageManager.from_backends(
+    db=SqliteBackend("./sessions.db"),
+    media=LocalMediaBackend("./media"),
+)
+memory = PersistentMemory(PersistentMemoryConfig(scope="hybrid"))
 
-# SmartAgent - Reasoning-focused with auto-configuration
-agent = SmartAgent(provider="ollama")
-
-# CopilotAgent - Coding-focused with review/write capabilities
-agent = CopilotAgent(provider="openai", model="gpt-4o")
-
-# MCPAgent - Extended tools via Model Context Protocol
-agent = MCPAgent(provider="ollama", mcp_config_path="mcp.json")
+agent = (
+    Agent(provider="gemini", model="gemini-2.5-flash")
+    .configure_tools(tool_preset="smart")
+    .configure_permissions(workspace_root="./workspace", allow_tools={"read_file", "search_text"})
+    .configure_telemetry(telemetry=True)
+    .use(storage)
+    .use(memory)
+)
 ```
 
----
+## Component Documentation
 
-## Skills System
-
-```python
-# Load built-in skills
-agent.load_skill("excel_operations")
-agent.load_skill("pdf_operations")
-
-# List available skills
-skills = agent.list_available_skills()
-
-# Unload a skill
-agent.unload_skill("excel_operations")
-```
-
----
-
-## Tool Presets
-
-```python
-# Lightweight - Basic filesystem + web tools
-agent = Agent(tools="lightweight")
-
-# Smart - Full agentic toolkit
-agent = Agent(tools="smart")
-
-# Copilot - Code-focused tools
-agent = Agent(tools="copilot")
-
-# Full - All available tools
-agent = Agent(tools="full")
-```
-
----
-
-## Documentation
-
-| Level | Guide | Description |
-|-------|-------|-------------|
-| **Beginner** | [Docs Home](./docs/README.md) | Overview, quick start, and starting-point guide |
-| | [Getting Started](./docs/getting-started.md) | Installation, providers, variants, approvals, streaming, env flags |
-| **Intermediate** | [Tools & Multi-Root Skills](./docs/skills-and-tools.md) | Built-in catalog, safety flags, presets, custom tools, `SKILL.md` bundles |
-| | [Case Studies & Recipes](./docs/case-studies-and-recipes.md) | Verified RAG, News, Finance, Educator, Coder, Hybrid Vision, and Memory recipes |
-| **Advanced** | [Base Classes & API Reference](./docs/api-reference.md) | LangChain-style reference of ABCs, Protocols, data types, args & return payloads |
-| | [Architecture & Runtime](./docs/architecture-and-runtime.md) | Core loop, 3-plane context, loop guard, parallelism policy, security boundaries |
-| | [Framework Comparison](./docs/framework-comparison.md) | Logicore vs. LangChain, LangGraph, CrewAI, Microsoft Agent Framework, Antigravity & ADK |
-| | [Handover Guide](./ARCHITECTURE.md) | Concise repository map and verification commands |
-
----
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     Your Application                        │
-├─────────────────────────────────────────────────────────────┤
-│                      Agent Layer                            │
-│  ┌─────────┐  ┌──────────┐  ┌──────────┐  ┌─────────────┐ │
-│  │ Session │  │  Tools   │  │  Skills  │  │   Memory    │ │
-│  │ Manager │  │ Registry │  │  Loader  │  │   Manager   │ │
-│  └─────────┘  └──────────┘  └──────────┘  └─────────────┘ │
-├─────────────────────────────────────────────────────────────┤
-│                   Execution Layer                           │
-│  ┌─────────────┐  ┌──────────────┐  ┌──────────────────┐  │
-│  │   Tool      │  │    Chat      │  │     Input        │  │
-│  │  Executor   │  │ Orchestrator │  │    Enricher      │  │
-│  └─────────────┘  └──────────────┘  └──────────────────┘  │
-├─────────────────────────────────────────────────────────────┤
-│                   Context Layer                             │
-│  ┌──────────────┐  ┌───────────────┐  ┌────────────────┐  │
-│  │   Token      │  │   Context     │  │    Prompt       │  │
-│  │  Estimator   │  │   Window Mgr  │  │   Assembler    │  │
-│  └──────────────┘  └───────────────┘  └────────────────┘  │
-├─────────────────────────────────────────────────────────────┤
-│                   Provider Layer                            │
-│  ┌────────┐  ┌────────┐  ┌────────┐  ┌────────┐  ┌──────┐ │
-│  │ Ollama │  │ OpenAI │  │ Gemini │  │  Groq  │  │Azure │ │
-│  └────────┘  └────────┘  └────────┘  └────────┘  └──────┘ │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │           ModelAvailabilityService (Failover)        │  │
-│  └──────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
-```
-
----
+| Component | Guide | Highlights |
+|---|---|---|
+| **Hub & Overview** | [docs/README.md](./docs/README.md) | Architecture overview, core design principles, full navigation map |
+| **Getting Started** | [docs/getting-started.md](./docs/getting-started.md) | Install, quickstart, fluent API, approvals, streaming, environment variables |
+| **Agents & Plugins** | [docs/agents/README.md](./docs/agents/README.md) | [Architecture](./docs/agents/architecture.md) + dedicated specs for [Core Agent](./docs/agents/core-agent.md), [BasicAgent](./docs/agents/basic-agent.md), [SmartAgent](./docs/agents/smart-agent.md), [CopilotAgent](./docs/agents/copilot-agent.md), [MCPAgent](./docs/agents/mcp-agent.md), [Retry & Recovery](./docs/agents/retry-and-recovery.md), and [Sessions & Plugins](./docs/agents/sessions-and-plugins.md) |
+| **Providers & Gateways** | [docs/providers/README.md](./docs/providers/README.md) | Architecture + dedicated specs for [Ollama](./docs/providers/ollama.md), [OpenAI](./docs/providers/openai.md), [Gemini](./docs/providers/gemini.md), [Groq](./docs/providers/groq.md), [Azure](./docs/providers/azure.md), [Custom Endpoints](./docs/providers/custom-endpoints.md), and [Custom Providers](./docs/providers/custom-provider-guide.md) |
+| **Storage (SQLite & Cloud)** | [docs/storage/README.md](./docs/storage/README.md) | [Architecture](./docs/storage/architecture.md) + dedicated specs for [SQLite](./docs/storage/sqlite-backend.md), [Media & Snapshots](./docs/storage/media-and-snapshots.md), [Execution Logs & Telemetry](./docs/storage/execution-logs-and-telemetry.md), and [Custom Cloud Backends](./docs/storage/custom-cloud-backends.md) |
+| **Context & Persistent Memory** | [docs/context-and-memory/README.md](./docs/context-and-memory/README.md) | [Architecture](./docs/context-and-memory/architecture.md) + dedicated specs for [Context Engine](./docs/context-and-memory/context-engine.md), [Policy & Compaction](./docs/context-and-memory/policy-and-compaction.md), and [Persistent Memory v2](./docs/context-and-memory/persistent-memory-v2.md) |
+| **Tools, Approvals & Parallelism** | [docs/tools/README.md](./docs/tools/README.md) | [Architecture](./docs/tools/architecture.md) + dedicated specs for [Built-In Tools & Presets](./docs/tools/builtin-tools-and-presets.md), [Custom Tools](./docs/tools/custom-tools.md), and [Permissions & Parallelism](./docs/tools/permissions-and-parallelism.md) |
+| **Model Context Protocol (MCP)** | [docs/mcp/README.md](./docs/mcp/README.md) | [Architecture](./docs/mcp/architecture.md) + dedicated specs for [Client & Config](./docs/mcp/client-and-config.md) and [Deferred Tool Loading](./docs/mcp/deferred-tool-loading.md) |
+| **Skills System** | [docs/skills/README.md](./docs/skills/README.md) | [Architecture](./docs/skills/architecture.md) + dedicated specs for [Built-In Skills](./docs/skills/builtin-skills.md) and [Authoring & Installing](./docs/skills/authoring-and-installing.md) |
+| **Streaming, Hooks & Telemetry** | [docs/runtime/README.md](./docs/runtime/README.md) | [Streaming & SSE](./docs/runtime/streaming-and-sse.md), [Execution Hooks](./docs/runtime/hooks.md), and [Telemetry, Tasks, Planning & Cron](./docs/runtime/telemetry-tasks-cron.md) |
+| **Base Classes & API Reference** | [docs/api-reference.md](./docs/api-reference.md) | Complete reference of ABCs, Protocols, data models, constructor signatures, and return payloads |
 
 ## Examples
 
 | Example | Description |
-|---------|-------------|
-| [Minimal Agent](./examples/01_basics/minimal_agent.py) | Simple getting-started agent |
-| [Custom Tools](./examples/01_basics/custom_tools_agent.py) | Agent with custom Python tools |
-| [Streaming CLI](./examples/streaming_cli.py) | Real-time token streaming CLI |
-| [Smart Agent](./examples/07_agent_variants/smart_reasoning.py) | Reasoning-focused agent |
-| [Copilot Coding](./examples/07_agent_variants/copilot_coding.py) | Coding-focused agent |
-| [SSE Server](./examples/08_advanced/sse_server.py) | Production SSE streaming server |
+|---|---|
+| [Production Ops Triage](./examples/01_basics/real_world_ops_agent.py) | Custom typed tools, `RetryPolicy`, fluent `.configure_*()` API across all 4 providers |
+| [Hybrid Local RAG](./examples/04_rag/local_rag_agent.py) | Zero-ML-dep BM25 + TF-IDF cosine RAG with section-aware chunking & citations |
+| [Sandboxed NCERT RAG Challenge](./examples/04_rag/run_ncert_rag_agent_challenge.py) | Autonomous Azure `DeepSeek-V4.1-Flash-1017` build + 48/48 pytest + LLM-in-tool threaded eval |
+| [External MCP Server](./examples/05_mcp/mcp_real_server_agent.py) | `MCPAgent` wired to real `@modelcontextprotocol/*` stdio servers |
+| [Skills Agent](./examples/06_skills/skill_agent.py) | Multi-root 2-tier lazy `SKILL.md` discovery & execution |
+| [Persistent Memory & Storage](./examples/08_advanced/memory_and_storage_agent.py) | Opt-in `PersistentMemory` v2 + `StorageManager` (`SqliteBackend` + `LocalMediaBackend`) |
+| [4-Provider Benchmark](./examples/08_advanced/multi_provider_benchmark.py) | Live tool-calling comparison across Azure, Gemini, Groq & Ollama |
+| [SSE Server](./examples/08_advanced/sse_server.py) | Streaming `StreamEvent` frames via `await agent.astream()` + `run_result.to_sse()` |
+| [DeepEval Evaluation Suite](./test_cases/evals/test_logicore_evals.py) | 20 real-world scenarios across Easy, Intermediate & Complex tasks |
 
----
+## Latest Release
 
-## Community
+- **Current Version**: `v1.0.3` (`logicore` on PyPI, Python 3.10+)
+- **Install**: `pip install logicore` or `pip install "logicore[all]"`
+- **Highlights**: Modular 7-arg `Agent` core, opt-in `.use()` plugins (`StorageManager`, `PersistentMemory` v2), 3-plane Context Engine, multi-provider `ResilientGateway` (Ollama, OpenAI, Gemini, Groq, Azure AI Foundry, OpenAI-compatible servers), MCP deferred tool loading, and multi-root `SKILL.md` skills.
 
-- **Discord**: [Join the server](https://discord.gg/Yz8yFzgQ)
-- **GitHub**: [RudraModi360/Agentry](https://github.com/RudraModi360/Agentry)
-- **PyPI**: [logicore](https://pypi.org/project/logicore/)
-- **Issues**: [Report bugs](https://github.com/RudraModi360/Agentry/issues)
+## Contributions & Acknowledgments
 
----
+Contributions are welcome! See [docs/contributing.md](./docs/contributing.md) for development setup, test commands, and PR guidelines.
 
-## Contributing
+### Contribution Log
+- **`@RudraModi360` (Rudra Modi)** — Creator & Maintainer (V1 → V3 architecture, multi-provider gateway, 3-plane context engine, pluggable SQLite/cloud storage, Persistent Memory v2, MCP & skills runtime).
 
-See [CONTRIBUTING.md](./docs/contributing.md) for development setup and guidelines.
-
----
+### Special Thanks
+On behalf of **`@RudraModi360` (Rudra Modi)**, a sincere thank you to **OpenCode** and **AntiGravity** for their guidance in planning, architectural design, and writing code throughout the development of Logicore.
 
 ## License
 
-MIT License - see [LICENSE](./LICENSE) for details.
-
----
-
-<p align="center">
-    Built with ❤️ for multi-provider agentic workflows
-</p>
+Logicore is released under the **Apache License 2.0** (`Apache-2.0`). See [LICENSE](./LICENSE) for full terms.

@@ -4,19 +4,7 @@ This guide covers every layer of Logicore's runtime so contributors and advanced
 
 ## 1. End-to-End Request Lifecycle
 
-```mermaid
-flowchart TD
-    U["User Input + Attachments"] --> IE["InputEnricher (resize/EXIF images, OCR fallback if text-only)"]
-    IE --> CE["ExperimentContextAdapter (3-plane memory: Text / Visual / Temporal)"]
-    CE --> GW["ResilientGateway (transport-only retries; fails fast on 413 / IncompleteOutput)"]
-    GW --> P["tool_call_parser (native + XML/JSON text fallback + __invalid_json__ repair)"]
-    P --> G["SemanticLoopGuard (dedup, range coverage, period 2-4 oscillation, result ledger)"]
-    G --> B["ParallelBatcher (contiguous distinct approval-free read-only batches)"]
-    B --> T["ToolExecutor (daemon threads + contextvars ToolContext + approvals + hooks)"]
-    T --> R["TurnRecoveryController (pivot reflection, partial salvage, wrap-up)"]
-    R -->|"More steps"| CE
-    R -->|"Final / Wrap-up"| O["Verified Output"]
-```
+![Logicore Agent Turn Execution Loop, Loop Guard & Turn Recovery](assets/runtime-request-lifecycle.gif)
 
 ## 2. Three-Plane Context Engine (`context_mode="experiment"`)
 
@@ -27,6 +15,8 @@ Located in `logicore/runtime/context/experiment/` and bridged via [experiment_ad
 - **Temporal plane (`SessionStore`)**: stores verbatim `transcript.jsonl`, spilled oversized tool outputs (`spill/`), and archived episodic summaries/notes (`episodic_archive.jsonl`).
 
 `force_compact(session_id)` handles reactive overflow/413 recovery via `repair → clear_old_outputs → compact → emergency`.
+
+![Logicore 5-Stage Context Compaction & Overflow Recovery Pipeline](assets/context-compaction-pipeline.gif)
 
 ## 3. Semantic Loop Guard & Recovery (`P3`)
 
