@@ -70,52 +70,14 @@ def register_tool_by_name(agent: Any, tool_name: str) -> None:
             )
 
 
-def load_plan_tools_only(agent: Any) -> None:
-    """Load plan + task tools without skills or other internals."""
-    from logicore.tasks import get_task_tools, get_task_tools_with_context
-    from logicore.tools.registry import TOOL_CATEGORIES, ToolRegistry
-
-    agent._ensure_task_manager()
-    tools = (
-        get_task_tools_with_context(agent._task_tool_context)
-        if agent._task_tool_context else get_task_tools()
-    )
-    for tool in tools:
-        agent.tool_executor.register_custom_tool(tool.name, tool.run)
-
-    plan_names = TOOL_CATEGORIES["task"] + TOOL_CATEGORIES["plan"]
-    existing_names = {
-        t.get("function", {}).get("name") for t in agent.internal_tools
-        if isinstance(t, dict)
-    }
-    temp = ToolRegistry(enabled_tools=[n for n in plan_names if n not in existing_names])
-    agent.internal_tools.extend(temp.schemas)
-    if not agent.supports_tools:
-        agent.supports_tools = True
-    agent._rebuild_system_prompt_with_tools()
-
-
 def load_structural_tools(
     agent: Any,
     *,
-    load_planning: bool = False,
     load_skills: bool = False,
     include_always_on: bool = False,
 ) -> None:
-    """Register task/plan executors and optional planning/skill/always-on tools."""
-    from logicore.tasks import get_task_tools, get_task_tools_with_context
+    """Register optional skill/always-on tools with zero hidden auto-injection."""
     from logicore.tools.registry import ToolRegistry
-
-    agent._ensure_task_manager()
-    task_tools = (
-        get_task_tools_with_context(agent._task_tool_context)
-        if agent._task_tool_context else get_task_tools()
-    )
-    for tool in task_tools:
-        agent.tool_executor.register_custom_tool(tool.name, tool.run)
-
-    if load_planning:
-        load_plan_tools_only(agent)
 
     if include_always_on:
         existing = {
@@ -138,19 +100,7 @@ def load_structural_tools(
 
 def load_default_tools(agent: Any) -> None:
     from logicore.tools import ALL_TOOL_SCHEMAS
-    from logicore.tasks import get_task_tool_schemas, get_task_tools, get_task_tools_with_context
 
-    agent._ensure_task_manager()
-    tools = (
-        get_task_tools_with_context(agent._task_tool_context)
-        if agent._task_tool_context else get_task_tools()
-    )
-    for tool in tools:
-        agent.tool_executor.register_custom_tool(tool.name, tool.run)
-    loaded_names = {t.get("function", {}).get("name") for t in ALL_TOOL_SCHEMAS}
-    task_schemas = get_task_tool_schemas()
-    if not any(s.get("function", {}).get("name") in loaded_names for s in task_schemas):
-        agent.internal_tools.extend(task_schemas)
     agent.internal_tools.extend(ALL_TOOL_SCHEMAS)
     agent.supports_tools = True
     agent._load_default_skills()
@@ -164,21 +114,9 @@ def load_tools_preset(agent: Any, preset: str) -> None:
     if preset not in TOOL_PRESETS:
         return
     preset_tools = TOOL_PRESETS[preset]
-    from logicore.tasks import get_task_tool_schemas, get_task_tools, get_task_tools_with_context
     from logicore.tools.registry import ToolRegistry
 
-    agent._ensure_task_manager()
-    tools = (
-        get_task_tools_with_context(agent._task_tool_context)
-        if agent._task_tool_context else get_task_tools()
-    )
-    for tool in tools:
-        agent.tool_executor.register_custom_tool(tool.name, tool.run)
     temp_registry = ToolRegistry(enabled_tools=preset_tools)
-    loaded_names = {t.get("function", {}).get("name") for t in temp_registry.schemas}
-    task_schemas = get_task_tool_schemas()
-    if not any(s.get("function", {}).get("name") in loaded_names for s in task_schemas):
-        agent.internal_tools.extend(task_schemas)
     agent.internal_tools.extend(temp_registry.schemas)
     agent.supports_tools = True
     agent._load_default_skills_for_preset(preset)

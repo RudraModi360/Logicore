@@ -22,7 +22,6 @@ from logicore.config.prompts import (
 from logicore.config.prompt_builder import build_system_prompt
 from logicore.tools.bash import BashTool, validate_command
 from logicore.tools.datetime import DateTimeTool
-from logicore.tools.document import ReadDocumentTool
 from logicore.tools.execution import _BashEngine, _is_benign_exit1, _validate_host_safety
 from logicore.tools.filesystem import (
     DeleteFileTool,
@@ -34,11 +33,10 @@ from logicore.tools.filesystem import (
     WriteFileTool,
     set_workspace_root,
 )
-from logicore.tools.media import MediaSearchTool
 from logicore.tools.memory import ReadHistoryTool, SearchHistoryTool
 from logicore.tools.registry import ToolRegistry
 from logicore.tools.skill_loader import LoadSkillTool
-from logicore.tools.web import ImageSearchTool, UrlFetchTool, WebSearchTool
+from logicore.tools.web import UrlFetchTool, WebSearchTool
 
 
 class TestPromptDietAndTemplates:
@@ -76,11 +74,11 @@ class TestPromptDietAndTemplates:
         sb_prompt = build_system_prompt(
             model_name="m",
             role="coder",
-            tools=[{"function": {"name": "edit_file"}}, {"function": {"name": "write_file_chunked"}}],
+            tools=[{"function": {"name": "edit_file"}}, {"function": {"name": "write_file"}}],
             custom_instructions="Prefer small typed diffs.",
         )
         assert "edit_file" in sb_prompt
-        assert "write_file_chunked" in sb_prompt
+        assert "write_file" in sb_prompt and "sections" in sb_prompt
         assert "Prefer small typed diffs." in sb_prompt
         assert "file_edit" not in sb_prompt and "file_write" not in sb_prompt
 
@@ -221,13 +219,15 @@ class TestBashHardeningAndToolFlags:
 
     def test_registry_has_p4_tools_and_accurate_safety_flags(self):
         reg = ToolRegistry(preset="smart")
-        for name in ("write_file_chunked", "update_plan", "mark_milestone", "save_note", "search_history", "read_history"):
+        for name in ("update_plan", "mark_milestone", "save_note", "search_history", "read_history"):
             assert reg.has_tool(name), f"Missing {name} in smart preset"
+        assert not reg.has_tool("write_file_chunked"), "write_file_chunked was merged into write_file"
+        assert not ToolRegistry(preset="full").has_tool("write_file_chunked")
 
         for ro_tool in (
             ReadFileTool(), ListFilesTool(), SearchFilesTool(), SearchTextTool(),
-            WebSearchTool(), UrlFetchTool(), ImageSearchTool(), ReadDocumentTool(),
-            MediaSearchTool(), DateTimeTool(), SearchHistoryTool(), ReadHistoryTool(),
+            WebSearchTool(), UrlFetchTool(),
+            DateTimeTool(), SearchHistoryTool(), ReadHistoryTool(),
             LoadSkillTool(),
         ):
             assert ro_tool.is_read_only() is True, ro_tool.name

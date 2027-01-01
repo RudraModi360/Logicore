@@ -72,7 +72,7 @@ from logicore.agent.turn_recovery import (
     truncated_content_nudge,
     truncated_nudge,
 )
-from logicore.runtime.context.experiment.utilities.text import extract_think
+from logicore.utils.text import extract_think
 
 logger = logging.getLogger(__name__)
 
@@ -410,63 +410,6 @@ class ChatOrchestrator:
             except Exception:
                 logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 411, exc_info=True)
 
-    def _has_open_tasks(self) -> bool:
-        """Check if there are OPEN (not completed) tasks in the current task store."""
-        if not hasattr(self.agent, '_task_manager') or not self.agent._task_manager:
-            return False
-        try:
-            tasks = self.agent._task_manager.store.list_all()
-            return any(t.status.value != "completed" for t in tasks)
-        except Exception:
-            return False
-
-    def _count_completed_tasks(self) -> int:
-        """Count completed tasks in the current task store."""
-        if not hasattr(self.agent, '_task_manager') or not self.agent._task_manager:
-            return 0
-        try:
-            return len(self.agent._task_manager.store.list_by_status("completed"))
-        except Exception:
-            return 0
-
-    def _get_orphaned_tasks(self, session_id: str) -> List[str]:
-        """Return IDs of tasks still in_progress OR pending at end of turn (potential orphans)."""
-        if not hasattr(self.agent, '_task_manager') or not self.agent._task_manager:
-            return []
-        try:
-            in_progress = self.agent._task_manager.store.list_by_status("in_progress")
-            pending = self.agent._task_manager.store.list_by_status("pending")
-            return [t.id for t in in_progress] + [t.id for t in pending]
-        except Exception:
-            return []
-
-    def _agent_summary_implies_completion(self, content: str) -> bool:
-        """Heuristic: does the final answer imply the tracked work was finished?
-
-        Guards against negated claims (e.g. "I have NOT completed") which the
-        previous naive substring match treated as completion.
-        """
-        if not content:
-            return False
-        text = content.lower()
-        done_signals = (
-            "completed", "done", "finished", "all tasks", "successfully",
-            "fixed", "implemented", "created", "verified", "all done",
-        )
-        negation_markers = (
-            "not ", "n't ", "never ", "no ", "haven't", "hasn't", "didn't",
-            "won't", "isn't", "aren't", "without",
-        )
-        for signal in done_signals:
-            idx = text.find(signal)
-            if idx == -1:
-                continue
-            preceding = text[max(0, idx - 15):idx]
-            if any(neg in preceding for neg in negation_markers):
-                continue
-            return True
-        return False
-
     async def run(
         self,
         user_input: Union[str, List[Dict[str, Any]]],
@@ -590,11 +533,14 @@ class ChatOrchestrator:
         tool_names: List[str] = []
         successful_tools_this_chat = 0
         if self.agent.supports_tools:
-            all_tools = await self.agent.tool_executor.get_all_tools(
-                self.agent.internal_tools, self.agent.disabled_tools,
-                context_length=self._tool_context_window(),
-                budget_config=self._tool_budget_config(),
-            )
+            if getattr(self.agent, "deferred_tools", False) or getattr(self.agent, "_auto_deferred", False):
+                all_tools = await self.agent.get_all_tools()
+            else:
+                all_tools = await self.agent.tool_executor.get_all_tools(
+                    self.agent.internal_tools, self.agent.disabled_tools,
+                    context_length=self._tool_context_window(),
+                    budget_config=self._tool_budget_config(),
+                )
             tool_names = [
                 t.get("function", {}).get("name", "")
                 for t in all_tools
@@ -654,6 +600,22 @@ class ChatOrchestrator:
                 self._turn_retry_state = TurnRetryState()
                 if self.debug:
                     logger.debug(f"\n[ChatOrchestrator] ITERATION {recovery.steps}/{recovery.max_steps}")
+
+                # Refresh active tool schemas when deferred discovery (tool_search_regex) loaded new tools
+                if self.agent.supports_tools and getattr(self.agent, "_tools_dirty", False):
+                    self.agent._tools_dirty = False
+                    all_tools = await self.agent.get_all_tools()
+                    tool_names = [
+                        t.get("function", {}).get("name", "")
+                        for t in all_tools
+                        if isinstance(t, dict)
+                    ]
+                    _set_schemas = getattr(self.agent.context_engine, "set_tool_schemas", None)
+                    if callable(_set_schemas):
+                        try:
+                            _set_schemas(all_tools or [])
+                        except Exception:
+                            logger.debug("Ignored exception refreshing deferred tool schemas", exc_info=True)
 
                 llm_start_time = time.time()
 
@@ -987,19 +949,8 @@ class ChatOrchestrator:
 
                 # 3. No tool calls = candidate final response
                 if not tool_calls:
-                    if last_tool_name == "enter_plan_mode":
-                        hint = (
-                            "You entered plan mode but did not create a plan. "
-                            "Use submit_plan to define the execution steps, then wait for approval."
-                        )
-                        pending_ephemeral = hint
-                        if self.debug:
-                            logger.debug("[ChatOrchestrator] Injected plan continuation hint after enter_plan_mode")
-                        continue
-
                     if recovery.steps < recovery.max_steps:
                         # Premature-finish guard (unchecked milestones / blocked repeat / unresolved failures / soft cap)
-                        open_tasks_n = len(self._get_orphaned_tasks(session_id)) if self._has_open_tasks() else 0
                         if (
                             recovery.premature_retries < recovery.max_premature_finish_checks
                             and premature_finish_reason(
@@ -1009,7 +960,6 @@ class ChatOrchestrator:
                                 recovery.last_newly_blocked,
                                 enable_goal_loop=recovery.enable_goal_loop,
                                 step_failure_nudge_threshold=recovery.step_failure_nudge_threshold,
-                                open_tasks_count=open_tasks_n,
                             )
                         ):
                             recovery.premature_retries += 1
@@ -1021,7 +971,6 @@ class ChatOrchestrator:
                                 recovery.last_newly_blocked,
                                 enable_goal_loop=recovery.enable_goal_loop,
                                 step_failure_nudge_threshold=recovery.step_failure_nudge_threshold,
-                                open_tasks_count=open_tasks_n,
                             )
                             continue
 
@@ -1938,15 +1887,6 @@ class ChatOrchestrator:
                 # itself is never mutated per-agent.
                 "approval_timeout": getattr(self.agent.tool_executor, "approval_timeout", None),
                 "allow_tools": set(getattr(self.agent.tool_executor, "allow_tools", set()) or set()),
-                # Per-session task resolution for task tools (R-06).
-                "task_manager": (
-                    self.agent.get_task_manager(session_id)
-                    if hasattr(self.agent, "get_task_manager") else None
-                ),
-                "task_tool_context": (
-                    self.agent._task_tool_contexts.get(session_id)
-                    if hasattr(self.agent, "_task_tool_contexts") else None
-                ),
             },
         )
 
@@ -1976,6 +1916,12 @@ class ChatOrchestrator:
         tool_ctx = self._build_tool_context(session_id, sctx_handles, cap=cap)
         ctx_token = set_tool_context(tool_ctx)
         try:
+            if name == "tool_search_regex" and callable(getattr(self.agent, "_execute_tool_search", None)):
+                raw = self.agent._execute_tool_search(
+                    norm_args.get("pattern", ".*"),
+                    norm_args.get("limit", 10),
+                )
+                return self.agent.tool_executor.normalize_tool_result(name, raw)
             return await self.agent.tool_executor.execute(
                 name, norm_args, session_id, local_result_cache
             )
@@ -2011,9 +1957,16 @@ class ChatOrchestrator:
         _tool_ctx = self._build_tool_context(session_id, _sctx_handles)
         _ctx_token = set_tool_context(_tool_ctx)
         try:
-            result = await self.agent.tool_executor.execute(
-                name, args, session_id, local_result_cache
-            )
+            if name == "tool_search_regex" and callable(getattr(self.agent, "_execute_tool_search", None)):
+                raw = self.agent._execute_tool_search(
+                    args.get("pattern", ".*"),
+                    args.get("limit", 10),
+                )
+                result = self.agent.tool_executor.normalize_tool_result(name, raw)
+            else:
+                result = await self.agent.tool_executor.execute(
+                    name, args, session_id, local_result_cache
+                )
         finally:
             reset_tool_context(_ctx_token)
 
@@ -2198,13 +2151,6 @@ class ChatOrchestrator:
         AFTER_TURN block). Hook failures are isolated by HookSystem itself
         (fail_fast=False), so this never breaks the turn.
         """
-        task_summary = {}
-        if hasattr(self.agent, '_task_manager') and self.agent._task_manager:
-            try:
-                task_summary = self.agent._task_manager.get_task_summary()
-            except Exception:
-                logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 2206, exc_info=True)
-
         after_turn_ctx = HookContext(
             hook_point=HookPoint.AFTER_TURN,
             messages=session.messages,
@@ -2215,43 +2161,12 @@ class ChatOrchestrator:
                 "iteration": getattr(recovery, "steps", 0),
                 "successful_tools": successful_tools,
                 "tools_used": tools_used or [],
-                "task_summary": task_summary,
             }
         )
         return await self._hook_system.execute(HookPoint.AFTER_TURN, after_turn_ctx)
 
     async def _finalize_response(self, content, session, session_id, active_callbacks, text_for_reminder, successful_tools_this_chat, emitter=None):
         """Handle final response (no tool calls)."""
-        # === AUTO-COMPLETION SAFETY NET ===
-        # Passive cleanup, NOT a routing decision. If there are still tasks left
-        # in_progress when the agent finishes and its summary clearly states the
-        # work is done, auto-complete them so nothing is stuck forever. This does
-        # not force planning - the LLM decides that via the system prompt.
-        if self._has_open_tasks():
-            orphaned = self._get_orphaned_tasks(session_id)
-            if orphaned:
-                if self._agent_summary_implies_completion(content):
-                    for tid in orphaned:
-                        try:
-                            self.agent._task_manager.complete_task(tid)
-                            if self.debug:
-                                logger.debug(f"[ChatOrchestrator] Auto-completed orphaned task {tid}")
-                        except Exception:
-                            logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 2240, exc_info=True)
-                else:
-                    # Summary does NOT imply completion — auto-fail abandoned tasks
-                    # so they don't stay stuck in_progress forever.
-                    for tid in orphaned:
-                        try:
-                            self.agent._task_manager.fail_task(tid, reason="Session ended without completing task")
-                            if self.debug:
-                                logger.debug(f"[ChatOrchestrator] Auto-failed abandoned task {tid}")
-                        except Exception:
-                            logger.debug("Ignored exception in logicore/agent/chat_orchestrator.py:%d", 2250, exc_info=True)
-                    logger.warning(
-                        f"[ChatOrchestrator] {len(orphaned)} task(s) abandoned at finalize (auto-failed): {orphaned}"
-                    )
-
         # Reminder verification
         if (
             self.agent._is_reminder_like_request(text_for_reminder)

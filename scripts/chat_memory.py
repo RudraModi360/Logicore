@@ -28,12 +28,15 @@ async def main() -> None:
     p.add_argument("--worker-model", default=None, help="Optional smaller model for memory extraction")
     p.add_argument("--with-storage", action="store_true", help="Also attach SQLite session storage")
     p.add_argument("--session", default=None, help="Session ID (defaults to 'default')")
+    p.add_argument("--worker-endpoint", default=None, help="Optional endpoint for memory extraction worker")
     p.add_argument("--debug", action="store_true")
     args = p.parse_args()
 
     memory = PersistentMemory(
         PersistentMemoryConfig(
             scope=args.scope,
+            worker_endpoint=args.worker_endpoint or args.endpoint,
+            worker_api_key=args.api_key,
             worker_provider=args.provider,
             worker_model=args.worker_model or args.model,
             enable_explicit_save_tool=True,

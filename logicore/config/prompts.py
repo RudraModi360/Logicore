@@ -36,7 +36,7 @@ CORE_BEHAVIOR_RULES = """## Working Style
 - Batch independent read-only checks/reads in parallel in one step; keep mutations and dependent steps sequential.
 - Avoid repeating identical checks that cannot reveal new information. After a change, run one targeted verification and finish when it passes.
 - Read relevant sections before editing. After a defect is identified, edit directly instead of re-reading unchanged files; page forward or search for new patterns rather than re-reading held lines.
-- For large files (>~200 lines or dense non-Latin/Unicode text), use `write_file_chunked` (when available) or sequential `write_file(overwrite=true)` + `write_file(append=true)`.
+- For large files (>~200 lines or dense non-Latin/Unicode text), use `write_file(sections=[...], contract=...)` or sequential `write_file(overwrite=true)` + `write_file(append=true)`.
 - On long multi-turn or multi-source tasks (and right after viewing images/pages that may be cleared), save key exact facts/IDs/numbers with `save_note` (when available); skip on simple tasks.
 - Before claiming you lack access to earlier turns or preferences, check `search_history` / `read_history` (when available).
 - For multi-line scripts or code containing `$`, write a `.py` file in the runtime temp directory and run it instead of inline double-quoted commands.
@@ -242,20 +242,15 @@ def _get_reasoning_section(reasoning_level: str = "medium") -> str:
 
 def _get_task_tracking_section() -> str:
     return (
-        "## Task & Plan Tracking\n"
-        "- For multi-step tasks (>5 steps), track progress with the available plan/task tools "
-        "(`update_plan`/`mark_milestone` or `task_create`/`task_update`). Skip on simple tasks.\n"
+        "## Plan & Working Memory\n"
+        "- For multi-step tasks (>5 steps), track progress with the unified working-memory tools "
+        "(`update_plan`, `mark_milestone`, `save_note`). Skip on simple tasks.\n"
         "- Keep updates brief and grounded in verified tool results."
     )
 
 
 def _get_plan_mode_section(enabled: bool = True) -> str:
-    if not enabled:
-        return ""
-    return (
-        "## Plan Mode\n"
-        "Use `enter_plan_mode` / `submit_plan` only for complex, high-risk tasks that need explicit user approval before editing."
-    )
+    return ""
 
 
 def _get_session_awareness_section() -> str:
@@ -355,17 +350,12 @@ def build_modular_prompt(
             parts.append(tsec)
 
     tool_names = _tool_names_from_list(tools)
-    if tool_names & {"web_search", "url_fetch", "image_search"} and tmpl_key != "minimal":
+    if tool_names & {"web_search", "url_fetch"} and tmpl_key != "minimal":
         parts.append(_get_web_search_intelligence_section())
 
     rsec = _get_reasoning_section(reasoning_level)
     if rsec and tmpl_key != "minimal":
         parts.append(rsec)
-
-    if plan_mode and (not tool_names or "enter_plan_mode" in tool_names):
-        psec = _get_plan_mode_section(True)
-        if psec:
-            parts.append(psec)
 
     if custom_instructions and custom_instructions.strip():
         parts.append(f"## Custom Instructions\n{custom_instructions.strip()}")
@@ -400,11 +390,9 @@ def get_system_prompt(
 
     tool_names = _tool_names_from_list(tools)
     # Never dump full schemas twice — keep a compact list only when tools exist and caller expects it
-    if tool_names & {"task_create", "update_plan", "mark_milestone", "enter_plan_mode"}:
+    if tool_names & {"update_plan", "mark_milestone", "save_note"}:
         parts.append(_get_task_tracking_section())
-    if plan_mode and (not tool_names or "enter_plan_mode" in tool_names) and role_key != "minimal":
-        parts.append(_get_plan_mode_section(True))
-    if tool_names & {"web_search", "url_fetch", "image_search"} and role_key != "minimal":
+    if tool_names & {"web_search", "url_fetch"} and role_key != "minimal":
         parts.append(_get_web_search_intelligence_section())
 
     rsec = _get_reasoning_section(reasoning_level)
@@ -467,8 +455,8 @@ def get_smart_agent_solo_prompt(
         tools = []
     tool_names = _tool_names_from_list(tools)
     has_internal = bool(tool_names & {
-        "bash", "web_search", "read_file", "write_file", "write_file_chunked",
-        "edit_file", "image_search", "url_fetch", "git_command", "view_image",
+        "bash", "web_search", "read_file", "write_file",
+        "edit_file", "url_fetch", "view_image",
     })
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -479,20 +467,18 @@ def get_smart_agent_solo_prompt(
     if has_internal:
         parts.append(CORE_BEHAVIOR_RULES)
         parts.append(_TOOL_USAGE_GUIDELINES)
-        if tool_names & {"web_search", "url_fetch", "image_search"}:
+        if tool_names & {"web_search", "url_fetch"}:
             parts.append(_get_web_search_intelligence_section())
         parts.append(_get_session_awareness_section())
     elif tools:
         parts.append(_STRUCTURAL_TOOL_USAGE_GUIDELINES)
-        if tool_names & {"task_create", "update_plan", "enter_plan_mode"}:
+        if tool_names & {"update_plan", "mark_milestone", "save_note"}:
             parts.append(_get_task_tracking_section())
     else:
         parts.append(
             "<no_tools>\nNo tools are enabled in this session. Answer directly using your knowledge.\n</no_tools>"
         )
 
-    if plan_mode and (has_internal or "enter_plan_mode" in tool_names):
-        parts.append(_get_plan_mode_section(True))
     rsec = _get_reasoning_section(reasoning_level)
     if rsec:
         parts.append(rsec)

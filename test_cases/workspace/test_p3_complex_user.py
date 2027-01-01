@@ -273,9 +273,9 @@ def test_orchestrator_server_cap_and_reasoning_only_and_narrated_retry(tmp_path:
     orch = ChatOrchestrator(agent)
     out = asyncio.run(orch.run("Check ping", session_id="s_rec"))
     assert out == "Pong received."
-    # Check call 2 received write_file_chunked guidance
+    # Check call 2 received write_file(sections=...) chunking guidance
     c2_sys = "\n".join(str(m.get("content", "")) for m in gw.calls[1]["messages"])
-    assert "write_file_chunked" in c2_sys
+    assert "write_file(" in c2_sys and "sections=" in c2_sys
     # Check call 3 got raised max_tokens after reasoning-only truncation
     assert gw.calls[2].get("max_tokens") is not None and gw.calls[2]["max_tokens"] > 8192
     # Check call 4 got narrated-next-step nudge

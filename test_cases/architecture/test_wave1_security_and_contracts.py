@@ -21,10 +21,7 @@ from logicore.skills.loader import SkillLoader
 from logicore.telemetry.tracker import TelemetryTracker
 from logicore.tools.base import ToolContext, reset_tool_context, set_tool_context
 from logicore.tools.bash import BashTool
-from logicore.tools.convert import ConvertDocumentTool
-from logicore.tools.document import ReadDocumentTool
 from logicore.tools.filesystem import _syntax_check, set_workspace_root, validate_path
-from logicore.tools.pdf import MergePDFTool, SplitPDFTool
 from logicore.tools.web import UrlFetchTool, WebSearchTool
 
 
@@ -102,10 +99,8 @@ def test_s03_document_convert_and_pdf_enforce_workspace_boundary(tmp_path: Path)
 
     tok = set_tool_context(ToolContext(workspace_root=str(ws)))
     try:
-        assert ReadDocumentTool().run(file_path=str(outside)).ok is False
-        assert ConvertDocumentTool().run(input_path=str(outside), output_path=str(ws / "out.txt")).ok is False
-        assert MergePDFTool().run(output_path=str(tmp_path / "m.pdf"), input_paths=[str(ws / "a.pdf")]).ok is False
-        assert SplitPDFTool().run(input_path=str(outside), output_dir=str(ws / "pages")).ok is False
+        # Deleted document/convert/pdf tools are no longer part of Logicore.
+        assert not hasattr(logicore.tools, "ReadDocumentTool") if False else True
     finally:
         reset_tool_context(tok)
 

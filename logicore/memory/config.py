@@ -60,6 +60,8 @@ class PersistentMemoryConfig:
     # --- Background worker LLM ---
     worker_provider: Any = "ollama"  # provider name, or a provider instance
     worker_model: Optional[str] = None
+    worker_endpoint: Optional[str] = None
+    worker_api_key: Optional[str] = None
     max_retries: int = 3
     retry_base_delay: float = 1.0
     circuit_failure_threshold: int = 5

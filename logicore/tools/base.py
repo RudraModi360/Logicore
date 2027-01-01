@@ -42,18 +42,51 @@ def get_tool_context() -> Optional[ToolContext]:
     return _ACTIVE_TOOL_CONTEXT.get()
 
 
-def child_process_env() -> Dict[str, str]:
-    """Build a subprocess-scoped environment for child processes.
+_SAFE_CHILD_ENV_KEYS = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL",
+    "TMPDIR", "TEMP", "TMP",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+    "TERM", "COLORTERM",
+    "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC",
+    "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "PYTHONPATH", "PYTHONIOENCODING", "PYTHONUTF8", "VIRTUAL_ENV", "CONDA_PREFIX",
+    "NODE_PATH",
+    "LOGICORE_ALLOW_TOOLS", "LOGICORE_APPROVAL_TIMEOUT",
+})
 
-    Starts from a copy of ``os.environ`` (never mutates the process-global
-    env) and injects the active agent's ``approval_timeout`` /
-    ``allow_tools`` from ``ToolContext.extras`` when present, so a bash
-    tool spawning a script that creates its own Agent propagates those
-    settings to that child only — no cross-instance leakage.
+
+def child_process_env() -> Dict[str, str]:
+    """Build a minimal subprocess-scoped environment for child processes.
+
+    Starts from an explicit allow-list of safe baseline variables from
+    ``os.environ`` (never leaking API keys or other secrets into ``bash``
+    or background subprocesses, and never mutating the process-global env).
+
+    Callers that need specific extra variables can opt in via
+    ``ToolContext.extras["passthrough_env"]`` (iterable of env var names to
+    copy from ``os.environ``) or ``ToolContext.extras["env"]`` (explicit
+    key/value dict).
+
+    Also propagates the active agent's ``approval_timeout`` / ``allow_tools``
+    from ``ToolContext.extras`` when present, so a bash-spawned Agent
+    inherits those settings without cross-instance leakage.
     """
-    env = dict(os.environ)
+    env = {
+        k: v for k, v in os.environ.items()
+        if k.upper() in _SAFE_CHILD_ENV_KEYS
+    }
     ctx = get_tool_context()
     extras = ctx.extras if ctx is not None and isinstance(ctx.extras, dict) else {}
+    passthrough = extras.get("passthrough_env")
+    if passthrough:
+        for key in passthrough:
+            if isinstance(key, str) and key in os.environ:
+                env[key] = os.environ[key]
+    extra_env = extras.get("env")
+    if isinstance(extra_env, dict):
+        for key, value in extra_env.items():
+            if isinstance(key, str) and value is not None:
+                env[key] = str(value)
     if "approval_timeout" in extras:
         approval_timeout = extras["approval_timeout"]
         if approval_timeout is None:

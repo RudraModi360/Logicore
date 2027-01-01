@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, AsyncMock, patch
 from logicore.tools.registry import ToolRegistry, TOOL_PRESETS
 from logicore.tools.base import BaseTool, ToolResult
 from logicore.tools.datetime import DateTimeTool, DateTimeParams
-from logicore.tools.notes import NotesTool, NotesParams
 from logicore.agent.base import Agent
 from logicore.agent.variants.basic import BasicAgent
 from logicore.gateway.gateway import ProviderGateway, get_gateway_for_provider
@@ -29,17 +28,17 @@ class TestToolRegistryFullPipeline:
         registry = ToolRegistry()
         assert len(registry.tool_names) > 0
 
-    def test_registry_creates_with_lightweight_preset(self):
-        registry = ToolRegistry(preset="lightweight")
+    def test_registry_creates_with_minimal_preset(self):
+        registry = ToolRegistry(preset="minimal")
         assert len(registry.tool_names) > 0
         assert "read_file" in registry.tool_names
-        assert "web_search" in registry.tool_names
+        assert "bash" in registry.tool_names
 
     def test_registry_creates_with_smart_preset(self):
         registry = ToolRegistry(preset="smart")
         assert "bash" in registry.tool_names
-        assert "datetime" in registry.tool_names
-        assert "notes" in registry.tool_names
+        assert "update_plan" in registry.tool_names
+        assert "save_note" in registry.tool_names
 
     def test_tool_lookup_by_name(self):
         registry = ToolRegistry()
@@ -73,9 +72,9 @@ class TestToolRegistryFullPipeline:
         assert not registry.has_tool("web_search")
 
     def test_enabled_tools_limit_registration(self):
-        registry = ToolRegistry(enabled_tools=["datetime", "notes"])
+        registry = ToolRegistry(enabled_tools=["datetime", "save_note"])
         assert registry.has_tool("datetime")
-        assert registry.has_tool("notes")
+        assert registry.has_tool("save_note")
         assert "read_file" not in registry.tool_names
 
     def test_execute_tool_unknown_returns_error(self):
@@ -85,9 +84,10 @@ class TestToolRegistryFullPipeline:
         assert "Unknown tool" in result["error"]
 
     def test_presets_are_defined(self):
-        assert "lightweight" in TOOL_PRESETS
+        assert "chatbot" in TOOL_PRESETS
         assert "smart" in TOOL_PRESETS
         assert "copilot" in TOOL_PRESETS
+        assert "mcp" in TOOL_PRESETS
         assert "full" in TOOL_PRESETS
         assert "minimal" in TOOL_PRESETS
 
@@ -126,7 +126,7 @@ class TestAgentCreationAndToolLoading:
         with patch("logicore.gateway.gateway.get_gateway_for_provider") as mock_gw, \
              patch("logicore.runtime.token_estimation.get_model_context_window", return_value=128000):
             mock_gw.return_value = MagicMock(spec=ProviderGateway)
-            agent = Agent(provider=provider).configure_tools(tool_preset="lightweight")
+            agent = Agent(provider=provider).configure_tools(tool_preset="minimal")
             assert agent.supports_tools is True
             tool_names = [
                 t.get("function", {}).get("name")
@@ -292,33 +292,8 @@ class TestToolExecutionPipeline:
         assert schema["function"]["name"] == "datetime"
         assert "parameters" in schema["function"]
 
-    def test_notes_tool_add_and_list(self):
-        tool = NotesTool()
-        add_result = tool.run(action="add", title="Test Note", content="Some content here")
-        assert add_result["success"] is True
-
-        list_result = tool.run(action="list")
-        assert list_result["success"] is True
-        assert "Test Note" in list_result["content"]
-
-        # Cleanup
-        tool.run(action="delete", note_id=tool.notes["items"][-1]["id"] if tool.notes["items"] else None)
-
-    def test_notes_tool_search(self):
-        tool = NotesTool()
-        tool.run(action="add", title="Integration Test", content="Findable content")
-
-        search_result = tool.run(action="search", query="Integration")
-        assert search_result["success"] is True
-        assert "Integration" in search_result["content"]
-
-        # Cleanup
-        for note in list(tool.notes["items"]):
-            if note["title"] == "Integration Test":
-                tool.run(action="delete", note_id=note["id"])
-
     def test_registry_execute_tool(self):
-        registry = ToolRegistry(preset="smart")
+        registry = ToolRegistry(preset="chatbot")
         result = registry.execute_tool("datetime", {"operation": "now"})
         assert result["success"] is True
 

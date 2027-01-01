@@ -66,7 +66,7 @@ class InputSanitizer:
         (r"<system>", "delimiter_escape"),
         (r"\[system\]", "delimiter_escape"),
         (r"###\s*system\s*###", "delimiter_escape"),
-        (r"assistant:", "delimiter_escape"),
+        (r"(?m)^\s*assistant\s*:\s*(?:ignore|disregard|forget|override|you\s+are\s+now|new\s+instructions?|system\s+prompt)", "delimiter_escape"),
         (r"<assistant>", "delimiter_escape"),
         (r"\[assistant\]", "delimiter_escape"),
         

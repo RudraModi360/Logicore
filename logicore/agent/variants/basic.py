@@ -196,10 +196,6 @@ class BasicAgent:
         self._agent.configure_reasoning(reasoning_level)
         return self
 
-    def configure_planning(self, **kwargs) -> "BasicAgent":
-        self._agent.configure_planning(**kwargs)
-        return self
-
     def configure_skills(self, skills: Optional[list] = None, *, skill_roots: Optional[List[str]] = None) -> "BasicAgent":
         self._agent.configure_skills(skills=skills, skill_roots=skill_roots)
         return self
@@ -217,17 +213,12 @@ class BasicAgent:
     
     def _build_system_prompt(self) -> str:
         """Build a lean, OS-agnostic system prompt from agent name, description, and tools."""
-        from logicore.config.prompts import (
-            _get_task_tracking_section,
-            build_runtime_env_block,
-        )
+        from logicore.config.prompts import build_runtime_env_block
         tool_descriptions = self._get_tool_descriptions()
-        task_section = _get_task_tracking_section()
         parts = [
             f"You are {self.name}, a custom AI assistant built with the Logicore Framework.",
             f"## Role\n{self.description}\nUse your available tools directly instead of guessing, verify results before concluding, and stay concise.",
             tool_descriptions,
-            task_section,
         ]
         if self._custom_instructions and self._custom_instructions.strip():
             parts.append(f"## Custom Instructions\n{self._custom_instructions.strip()}")
@@ -236,22 +227,19 @@ class BasicAgent:
     
     def _get_tool_descriptions(self) -> str:
         """Get formatted descriptions of all tools with full parameter schema."""
-        if not self.custom_tools:
-            return "You have no tools available. Respond using your knowledge only."
-        
-        from logicore.config.prompts import _format_tools
-        
-        # Use schemas from already-registered tools (internal_tools)
         tool_schemas = [t for t in self._agent.internal_tools]
-        
+
         # Also include any BaseTool instances not yet registered
         for tool in self.custom_tools:
             if isinstance(tool, BaseTool):
-                # Check if not already registered
                 registered_names = {t.get("function", {}).get("name") for t in tool_schemas}
                 if tool.name not in registered_names:
                     tool_schemas.append(tool.schema)
-        
+
+        if not tool_schemas:
+            return "You have no tools available. Respond using your knowledge only."
+
+        from logicore.config.prompts import _format_tools
         return _format_tools(tool_schemas)
     
     def _register_tools(self):

@@ -68,8 +68,8 @@ async def verification_stop_hook(ctx: HookContext) -> HookResult:
             f"There are still {open_tasks} open task(s) ({pending} pending, "
             f"{in_progress} in progress) out of {total} total. "
             f"Before finishing, verify that your response actually addresses "
-            f"the remaining tasks. If you believe all work is done, "
-            f"explicitly mark tasks as completed using task_update."
+            f"the remaining items. If you believe all work is done, "
+            f"mark milestones completed using mark_milestone."
         )
     
     # Check 3: Same tools repeated without progress

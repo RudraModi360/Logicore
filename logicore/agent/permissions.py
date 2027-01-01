@@ -90,15 +90,19 @@ class PermissionSystem:
         if context is None:
             context = {}
         
-        # Read-only tools: always allow
-        if tool.is_read_only(args):
-            return PermissionResult(
-                decision=PermissionDecision.ALLOW,
-                reason="Read-only operation"
-            )
-        
-        # Check PLAN mode BEFORE destructive/auto rules so writes stay blocked
+        # Check PLAN mode FIRST so destructive/write operations stay blocked even
+        # if a tool also claims to be read-only.
         if self.mode == PermissionMode.PLAN:
+            if tool.is_destructive(args):
+                return PermissionResult(
+                    decision=PermissionDecision.DENY,
+                    reason="Destructive operations blocked in plan mode"
+                )
+            if tool.is_read_only(args):
+                return PermissionResult(
+                    decision=PermissionDecision.ALLOW,
+                    reason="Read-only operation allowed in plan mode"
+                )
             import os as _os
             plan_file = context.get("plan_file_path")
             target_file = args.get("file_path") or args.get("path") or ""
@@ -118,11 +122,18 @@ class PermissionSystem:
                 reason="Write operations blocked in plan mode"
             )
         
-        # Destructive tools: always ask
+        # Destructive tools: always ask before any read-only auto-allow rule
         if tool.is_destructive(args):
             return PermissionResult(
                 decision=PermissionDecision.ASK,
                 reason="Destructive operation requires confirmation"
+            )
+        
+        # Read-only tools: always allow
+        if tool.is_read_only(args):
+            return PermissionResult(
+                decision=PermissionDecision.ALLOW,
+                reason="Read-only operation"
             )
         
         # Default mode: ask for non-read-only tools (more restrictive)

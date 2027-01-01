@@ -187,26 +187,14 @@ class Agent:
         self._reasoning_controller = None
         self.configure_reasoning("medium")
 
-        # Task Management (lazy directories — zero disk writes on init)
+        # Activity & session progress tracking (internal telemetry only)
         from logicore.tasks import ActivityTracker, SessionProgressWriter
-        from logicore.config import settings
-        self._task_base_dir = str(settings.paths.tasks_dir)
         self._active_session_id = contextvars.ContextVar(f"logicore_session_{id(self)}", default=None)
-        self._task_managers = {}
-        self._task_stores = {}
-        self._task_tool_contexts = {}
         self._execution_logs = {}
         self._session_orchestrators = {}
-        self._default_task_store = None
-        self._default_task_manager = None
-        self._default_task_tool_context = None
         self._activity_tracker = ActivityTracker()
         self._agent_id = f"agent-{id(self)}"
         self._session_progress_writers: Dict[str, SessionProgressWriter] = {}
-
-        # Plan Mode (opt-in via configure_planning())
-        self._plan_mode_enabled = False
-        self._planner = None
 
         # Tool Management (workspace_root is scoped per-Agent via ToolContext)
         self.internal_tools = []
@@ -451,20 +439,6 @@ class Agent:
             logger.debug("Ignored exception in logicore/agent/base.py:%d", 451, exc_info=True)
         return self
 
-    def configure_planning(self, *, plan_mode: bool = False, load_plan_tools: bool = False) -> "Agent":
-        """Configure optional plan mode and planning tools (returns ``self``)."""
-        self._plan_mode_enabled = bool(plan_mode)
-        if self._plan_mode_enabled and self._planner is None:
-            try:
-                from logicore.runtime.planner import PlanService
-                self._planner = PlanService(project_dir=None)
-            except ImportError:
-                logger.debug("Ignored exception in logicore/agent/base.py:%d", 462, exc_info=True)
-        if load_plan_tools:
-            self._load_plan_tools_only()
-            self._rebuild_system_prompt_with_tools()
-        return self
-
     def configure_skills(
         self,
         skills: Optional[list] = None,
@@ -483,7 +457,6 @@ class Agent:
         tools: Optional[list] = None,
         *,
         tool_preset: Optional[str] = None,
-        load_plan_tools: bool = False,
         workspace_root: Optional[str] = None,
         skills: Optional[list] = None,
         include_always_on: bool = False,
@@ -507,9 +480,8 @@ class Agent:
         elif tools is None:
             self.load_default_tools()
         elif tools == []:
-            if include_always_on or load_plan_tools or (skills is not None and skills != []):
+            if include_always_on or (skills is not None and skills != []):
                 self._load_structural_tools(
-                    load_planning=load_plan_tools,
                     load_skills=(skills is not None and skills != []),
                     include_always_on=include_always_on,
                 )
@@ -529,8 +501,6 @@ class Agent:
                     self._register_tool_by_name(item)
             if len(self.internal_tools) > 0:
                 self.supports_tools = True
-            if load_plan_tools:
-                self._load_plan_tools_only()
             self._rebuild_system_prompt_with_tools()
         elif tool_preset and tool_preset in TOOL_PRESETS:
             self.load_tools_preset(tool_preset)
@@ -748,18 +718,6 @@ class Agent:
             return self._reasoning_controller.get_state_summary()
         return {"level": self._reasoning_level, "controller": "not_initialized"}
     
-    # === Plan Mode API ===
-    
-    @property
-    def planner(self):
-        return self._planner
-    
-    @property
-    def is_in_plan_mode(self) -> bool:
-        if self._planner:
-            return self._planner.is_in_plan_mode
-        return False
-
     # === System Prompt Management ===
     
     def _rebuild_system_prompt_with_tools(self):
@@ -783,7 +741,6 @@ class Agent:
                 model_name=self.model_name,
                 role=self.role,
                 tools=self.internal_tools,
-                plan_mode=self._plan_mode_enabled,
                 workspace_root=self.workspace_root,
                 custom_instructions=getattr(self, "_custom_instructions", ""),
             )
@@ -872,11 +829,8 @@ class Agent:
     def _register_tool_by_name(self, tool_name: str):
         _tool_reg.register_tool_by_name(self, tool_name)
 
-    def _load_plan_tools_only(self):
-        _tool_reg.load_plan_tools_only(self)
-
-    def _load_structural_tools(self, load_planning: bool = False, load_skills: bool = False, include_always_on: bool = False):
-        _tool_reg.load_structural_tools(self, load_planning=load_planning, load_skills=load_skills, include_always_on=include_always_on)
+    def _load_structural_tools(self, load_skills: bool = False, include_always_on: bool = False):
+        _tool_reg.load_structural_tools(self, load_skills=load_skills, include_always_on=include_always_on)
 
     def load_default_tools(self):
         _tool_reg.load_default_tools(self)
@@ -1045,13 +999,6 @@ class Agent:
             raise RuntimeError("Cannot delete a session while a run is active")
         del self.sessions[session_id]
         self.tool_executor.clear_session_approvals(session_id)
-        if session_id == "default":
-            self._default_task_manager = None
-            self._default_task_store = None
-            self._default_task_tool_context = None
-        self._task_managers.pop(session_id, None)
-        self._task_stores.pop(session_id, None)
-        self._task_tool_contexts.pop(session_id, None)
         self._execution_logs.pop(session_id, None)
         self._session_orchestrators.pop(session_id, None)
         clear_context = getattr(self.context_engine, "delete_session", None)
@@ -1111,87 +1058,6 @@ class Agent:
     ) -> str:
         return self.context_engine.distill_tool_result(tool_name, result, reused, session_id=session_id)
 
-    # === Task Management ===
-    
-    def _ensure_task_manager(self, session_id: str = "default") -> None:
-        if session_id in self._task_managers:
-            return
-        from logicore.tasks import TaskManager, TaskStore, SessionProgressWriter, set_task_manager, set_agent_id, TaskToolContext
-        store = TaskStore(base_dir=self._task_base_dir, task_list_id=session_id)
-        manager = TaskManager(store)
-        # Create context for dependency injection (enables multi-agent scenarios)
-        context = TaskToolContext(task_manager=manager, agent_id=self._agent_id)
-        self._task_stores[session_id] = store
-        self._task_managers[session_id] = manager
-        self._task_tool_contexts[session_id] = context
-        if session_id == "default":
-            self._default_task_store = store
-            self._default_task_manager = manager
-            self._default_task_tool_context = context
-        if session_id not in self._session_progress_writers:
-            self._session_progress_writers[session_id] = SessionProgressWriter(
-                workspace_root=str(settings.paths.sessions_dir),
-                session_id=session_id,
-            )
-
-    def get_task_manager(self, session_id: str = "default"):
-        self._ensure_task_manager(session_id)
-        return self._task_managers[session_id]
-
-    @property
-    def _task_manager(self):
-        sid = self._active_session_id.get()
-        return self._task_managers.get(sid) if sid is not None else getattr(self, "_default_task_manager", None)
-
-    @_task_manager.setter
-    def _task_manager(self, value):
-        sid = self._active_session_id.get()
-        if sid is not None:
-            if value is None:
-                self._task_managers.pop(sid, None)
-            else:
-                self._task_managers[sid] = value
-            if sid == "default":
-                self._default_task_manager = value
-        else:
-            self._default_task_manager = value
-
-    @property
-    def _task_store(self):
-        sid = self._active_session_id.get()
-        return self._task_stores.get(sid) if sid is not None else getattr(self, "_default_task_store", None)
-
-    @_task_store.setter
-    def _task_store(self, value):
-        sid = self._active_session_id.get()
-        if sid is not None:
-            if value is None:
-                self._task_stores.pop(sid, None)
-            else:
-                self._task_stores[sid] = value
-            if sid == "default":
-                self._default_task_store = value
-        else:
-            self._default_task_store = value
-
-    @property
-    def _task_tool_context(self):
-        sid = self._active_session_id.get()
-        return self._task_tool_contexts.get(sid) if sid is not None else getattr(self, "_default_task_tool_context", None)
-
-    @_task_tool_context.setter
-    def _task_tool_context(self, value):
-        sid = self._active_session_id.get()
-        if sid is not None:
-            if value is None:
-                self._task_tool_contexts.pop(sid, None)
-            else:
-                self._task_tool_contexts[sid] = value
-            if sid == "default":
-                self._default_task_tool_context = value
-        else:
-            self._default_task_tool_context = value
-
     @property
     def execution_log(self):
         sid = self._active_session_id.get()
@@ -1225,16 +1091,20 @@ class Agent:
     @asynccontextmanager
     async def _session_scope(self, session_id):
         from logicore.tools.base import ToolContext, set_tool_context, reset_tool_context
+        from logicore.tasks import SessionProgressWriter
         async with self._get_session_lock(session_id):
             token = self._active_session_id.set(session_id)
             tool_token = None
             try:
-                self._ensure_task_manager(session_id)
+                if session_id not in self._session_progress_writers:
+                    from logicore.config import settings
+                    self._session_progress_writers[session_id] = SessionProgressWriter(
+                        workspace_root=str(settings.paths.sessions_dir),
+                        session_id=session_id,
+                    )
                 tool_token = set_tool_context(ToolContext(
                     session_id=session_id, workspace_root=self.workspace_root,
-                    extras={"task_manager": self._task_managers[session_id],
-                            "task_tool_context": self._task_tool_contexts[session_id],
-                            "approval_timeout": getattr(self.tool_executor, "approval_timeout", None),
+                    extras={"approval_timeout": getattr(self.tool_executor, "approval_timeout", None),
                             "allow_tools": set(getattr(self.tool_executor, "allow_tools", set()) or ())},
                 ))
                 yield

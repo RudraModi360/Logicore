@@ -20,57 +20,11 @@ from logicore.stream.events import (
     set_current_emitter,
 )
 from logicore.tools.base import ToolContext, reset_tool_context, set_tool_context
-from logicore.tools.git import GitCommandTool
 from logicore.tools.vision import _StandaloneAttachmentStore
-from logicore.tools.web import ImageSearchTool
 from logicore.utils.conversion import convert_to_html
 
 
-def test_s10_git_command_blocks_destructive_flags_and_outside_cwd(tmp_path: Path):
-    gt = GitCommandTool()
-    assert gt._validate_command("branch -D feature") is not None
-    assert gt._validate_command("branch -d merged") is None
-    assert gt._validate_command("push  --force origin main") is not None
-    assert gt._validate_command("clean -df") is not None
-    assert gt._validate_command("-c core.sshCommand=id status") is not None
-    assert gt._validate_command("log --upload-pack=/bin/sh") is not None
-
-    ws = tmp_path / "ws"
-    outside = tmp_path / "out"
-    ws.mkdir()
-    outside.mkdir()
-    tok = set_tool_context(ToolContext(workspace_root=str(ws)))
-    try:
-        res = gt.run("status", working_directory=str(outside))
-        assert res.ok is False and "outside workspace" in (res.get("error") or "").lower()
-    finally:
-        reset_tool_context(tok)
-
-
-def test_s11_image_search_blocks_xss_and_non_http_and_conversion_escapes_title(tmp_path: Path):
-    t = ImageSearchTool()
-    fake_results = [
-        {
-            "url": "https://example.com/a'b",
-            "thumbnail": "https://example.com/t.png",
-            "title": "Pic <script>alert(1)</script>",
-            "source": "example.com",
-        },
-        {
-            "url": "javascript:alert(1)",
-            "thumbnail": "https://example.com/t.png",
-            "title": "Evil",
-            "source": "evil",
-        },
-    ]
-    with patch.object(t, "_exa_image_search", return_value=fake_results):
-        res = t.run("cats", num_images=2)
-    assert res.ok is True
-    assert "onclick=" not in res.text
-    assert "javascript:" not in res.text
-    assert "<script>" not in res.text
-    assert 'target="_blank" rel="noopener noreferrer"' in res.text
-
+def test_s11_conversion_escapes_title(tmp_path: Path):
     out_html = tmp_path / "doc.html"
     convert_to_html("hello", str(out_html), title="<script>xss</script>")
     content = out_html.read_text(encoding="utf-8")

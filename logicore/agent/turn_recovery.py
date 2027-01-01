@@ -13,14 +13,14 @@ from typing import Any, Dict, List, Optional
 
 from logicore.agent.tool_call_parser import strip_stray_tool_markup
 from logicore.gateway.errors import is_truncated_reason
-from logicore.runtime.context.experiment.utilities.text import clip
+from logicore.utils.text import clip
 
 MAX_NARRATED_RETRIES = 2
 MAX_FREE_BOOKKEEPING = 6
 MAX_CONSECUTIVE_SAME_RESPONSE = 3
 
 _FILE_WRITE_TOOLS = frozenset({
-    "write_file", "write_file_chunked", "edit_file", "append_file", "patch_file",
+    "write_file", "edit_file", "append_file", "patch_file",
 })
 
 # High-bar match for replies that announce an imminent tool action instead of
@@ -116,7 +116,7 @@ def server_cap_nudge(exc: Any, cap: int) -> str:
     if is_write or (not tool_names and len(partial_text) > 1500):
         lines.append(
             "Next action: for large files (>~200 lines or dense Indic/Unicode text), call "
-            "`write_file_chunked(path=..., contract=..., sections=[...])` so 3-4+ smaller sections "
+            "`write_file(file_path=..., contract=..., sections=[...])` so 3-4+ smaller sections "
             "are generated in parallel across separate requests sharing one contract — or write "
             "sequentially with `write_file(overwrite=true)` for chunk 1 and `write_file(append=true)` "
             "for subsequent chunks."
@@ -128,7 +128,7 @@ def server_cap_nudge(exc: Any, cap: int) -> str:
     if partial_text and not tool_names:
         lines.append(
             f"Your previous draft emitted {len(partial_text)} chars of prose before cutting off. "
-            "Deliver a tighter, complete response (or write long deliverables to a file via `write_file_chunked`)."
+            "Deliver a tighter, complete response (or write long deliverables to a file via `write_file(sections=[...])`)."
         )
     return "\n".join(lines)
 
@@ -153,7 +153,7 @@ def incomplete_output_nudge(
             "Keep reasoning minimal and act directly."
         )
     if any(is_file_write_tool(n) for n in tool_names):
-        lines.append("Split large writes with `write_file_chunked` or sequential `write_file(append=true)`.")
+        lines.append("Split large writes with `write_file(sections=[...])` or sequential `write_file(append=true)`.")
     else:
         lines.append("Keep reasoning brief and emit your next tool call or complete final answer directly.")
     return "\n".join(lines)
@@ -430,7 +430,7 @@ def build_reflection_prompt(summary_lines: List[str]) -> str:
 
 def sanitize_reflection_text(raw_text: str) -> str:
     """Strip think blocks & tool markup; ignore leaked bare guesses (<15 chars)."""
-    from logicore.runtime.context.experiment.utilities.text import strip_think
+    from logicore.utils.text import strip_think
 
     candidate = strip_stray_tool_markup(strip_think(raw_text or "")).strip()
     return candidate if len(candidate) >= 15 else ""

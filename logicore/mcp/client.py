@@ -139,9 +139,9 @@ class MCPClientManager:
                 )
                 self.server_tasks[server_name] = task
 
-                # Wait for interaction (timeout 10s)
+                # Wait for server handshake (allow slower npx startups like @azure/mcp)
                 try:
-                    await asyncio.wait_for(ready_event.wait(), timeout=10.0)
+                    await asyncio.wait_for(ready_event.wait(), timeout=60.0)
 
                     if server_name in self.sessions:
                         logger.info("[MCP Client] Connected to server: %s", server_name)
@@ -177,7 +177,11 @@ class MCPClientManager:
                         "function": {
                             "name": tool.name,
                             "description": tool.description,
-                            "parameters": tool.inputSchema,
+                            "parameters": (
+                                getattr(tool, "inputSchema", None)
+                                or getattr(tool, "input_schema", None)
+                                or {}
+                            ),
                         },
                     }
                     all_tools.append(logicore_tool)
@@ -205,13 +209,14 @@ class MCPClientManager:
                 if item.type == "text":
                     output.append(item.text)
                 elif item.type == "image":
-                    output.append(f"[Image: {item.mimeType}]")
+                    mime = getattr(item, "mimeType", None) or getattr(item, "mime_type", None) or "unknown"
+                    output.append(f"[Image: {mime}]")
                 elif item.type == "resource":
                     output.append(f"[Resource: {item.uri}]")
 
         final_output = "\n".join(output)
 
-        if result.isError:
+        if getattr(result, "isError", getattr(result, "is_error", False)):
             return {"success": False, "error": final_output}
         else:
             return {"success": True, "content": final_output}

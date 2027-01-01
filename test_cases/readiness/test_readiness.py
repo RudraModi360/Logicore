@@ -67,7 +67,7 @@ class TestToolRegistry:
 
         assert ToolRegistry is not None
 
-    @pytest.mark.parametrize("preset", ["lightweight", "smart", "copilot", "full", "minimal"])
+    @pytest.mark.parametrize("preset", ["chatbot", "smart", "copilot", "mcp", "full", "minimal"])
     def test_preset_exists(self, preset):
         from logicore.tools.registry import TOOL_PRESETS
 
@@ -85,7 +85,7 @@ class TestToolRegistry:
         assert "execute_command" not in names
         assert "code_execute" not in names
 
-    @pytest.mark.parametrize("preset", ["lightweight", "smart", "copilot", "minimal"])
+    @pytest.mark.parametrize("preset", ["chatbot", "smart", "copilot", "mcp", "minimal"])
     def test_preset_registry_loads(self, preset):
         from logicore.tools.registry import ToolRegistry
 
@@ -95,13 +95,11 @@ class TestToolRegistry:
     def test_global_registries_exist(self):
         from logicore.tools.registry import (
             registry,
-            lightweight_registry,
             smart_registry,
             copilot_registry,
         )
 
         assert registry is not None
-        assert lightweight_registry is not None
         assert smart_registry is not None
         assert copilot_registry is not None
 
