@@ -1,4 +1,4 @@
-__version__ = "1.0.3"
+__version__ = "3.0.1"
 
 from .agent.base import Agent
 from .agent.plugin import AgentPlugin
@@ -21,6 +21,7 @@ from .stream.result import AgentRunResult
 from .stream.sse import as_sse, events_to_sse, SSE_DONE
 
 _LAZY_PROVIDER_EXPORTS = {
+    "OpenAIProvider": ".providers.openai_provider",
     "OllamaProvider": ".providers.ollama_provider",
     "GroqProvider": ".providers.groq_provider",
     "GeminiProvider": ".providers.gemini_provider",
@@ -53,6 +54,7 @@ __all__ = [
     "create_agent",
     "tool",
     # Providers
+    "OpenAIProvider",
     "OllamaProvider",
     "GroqProvider",
     "GeminiProvider",

@@ -100,7 +100,7 @@ class SmartAgent(Agent):
 
     async def reason(self, problem: str, session_id: str = None) -> str:
         """Explicitly request step-by-step reasoning for a problem."""
-        prompt = f"""Please think through this problem step by step using the 'think' tool:
+        prompt = f"""Please think through this problem step by step:
 
 {problem}
 

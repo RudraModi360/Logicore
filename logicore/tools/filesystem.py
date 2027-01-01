@@ -15,12 +15,12 @@ from pydantic import BaseModel, Field
 from .base import BaseTool, ToolResult, get_tool_context
 from .dedup import file_state_cache
 from logicore.utilities.file_text import decode_text_file, encode_text_file, TextFileError
-from logicore.runtime.context.experiment.utilities.files import (
+from logicore.utils.files import (
     atomic_write_bytes,
     file_version,
     path_key,
 )
-from logicore.runtime.context.experiment.utilities.text import clip, extract_think
+from logicore.utils.text import clip, extract_think
 
 
 def _fmt_size(n: int) -> str:
@@ -139,13 +139,6 @@ class ReadFileParams(BaseModel):
     limit: Optional[int] = Field(None, description='Optional maximum number of lines to return', ge=1, le=5000)
     start_char: int = Field(0, description='Optional character offset within long lines', ge=0)
 
-class WriteFileParams(BaseModel):
-    file_path: str = Field(..., description='Path for new file/directory.')
-    content: str = Field(..., description='File content (use empty string "" for directories)')
-    file_type: Literal['file', 'directory'] = Field('file', description='Create file or directory')
-    overwrite: bool = Field(False, description='Overwrite existing file')
-    append: bool = Field(False, description='Append content to existing file (creates if missing)')
-
 class WriteChunkSectionParams(BaseModel):
     title: str = Field(..., description='Short section title')
     instructions: str = Field(..., description='Detailed instructions for generating this section')
@@ -153,13 +146,16 @@ class WriteChunkSectionParams(BaseModel):
     starts_with: Optional[str] = Field(None, description='Optional boundary marker this section starts with')
     ends_with: Optional[str] = Field(None, description='Optional boundary marker this section ends with')
 
-class WriteFileChunkedParams(BaseModel):
-    file_path: str = Field(..., description='Path to target file to create or overwrite')
-    contract: str = Field('', description='Shared contract (imports, names, styles, schemas) every section follows')
-    sections: List[WriteChunkSectionParams] = Field(..., description='Ordered list of sections to generate and stitch')
-    overwrite: bool = Field(False, description='Overwrite an existing file')
-    parallel: bool = Field(True, description='Generate sections concurrently (default True)')
-    max_workers: int = Field(4, description='Maximum parallel section workers (1-6)', ge=1, le=6)
+class WriteFileParams(BaseModel):
+    file_path: str = Field(..., description='Path for new file/directory.')
+    content: Optional[str] = Field(None, description='File content (required for single-shot writes; use "" for directories). Omit when using sections for chunked writes.')
+    file_type: Literal['file', 'directory'] = Field('file', description='Create file or directory')
+    overwrite: bool = Field(False, description='Overwrite existing file')
+    append: bool = Field(False, description='Append content to existing file (creates if missing)')
+    contract: str = Field('', description='Chunked mode only: shared contract (imports, names, styles, schemas) every section follows')
+    sections: Optional[List[WriteChunkSectionParams]] = Field(None, description='Chunked mode: ordered list of sections to generate across requests and stitch atomically into file_path')
+    parallel: bool = Field(True, description='Chunked mode only: generate sections concurrently (default True)')
+    max_workers: int = Field(4, description='Chunked mode only: maximum parallel section workers (1-6)', ge=1, le=6)
 
 class EditFileParams(BaseModel):
     file_path: str = Field(..., description='Path to file to edit.')
@@ -355,8 +351,15 @@ class ReadFileTool(BaseTool):
 
 class WriteFileTool(BaseTool):
     name = "write_file"
-    description = "Create NEW files or directories. Check if file exists first."
+    description = (
+        "Create or overwrite files/directories. Pass 'content' for normal single-shot or append writes, "
+        "or pass 'sections' (with optional 'contract') for chunked multi-section generation with automatic "
+        "continuation, boundary stitching, syntax check (.py/.json), and atomic commit."
+    )
     args_schema = WriteFileParams
+
+    def __init__(self, llm_factory=None):
+        self._llm_factory = llm_factory
 
     def _sanitize_content(self, content: str, file_path: str) -> str:
         """Sanitize file content to fix common LLM escaping issues.
@@ -397,7 +400,30 @@ class WriteFileTool(BaseTool):
         
         return content
 
-    def run(self, file_path: str, content: str, file_type: str = 'file', overwrite: bool = False, append: bool = False) -> ToolResult:
+    def run(
+        self,
+        file_path: str,
+        content: Optional[str] = None,
+        file_type: str = 'file',
+        overwrite: bool = False,
+        append: bool = False,
+        contract: str = "",
+        sections: Optional[List[Any]] = None,
+        parallel: bool = True,
+        max_workers: int = 4,
+    ) -> ToolResult:
+        if sections is not None:
+            return self._run_chunked(
+                file_path=file_path,
+                sections=sections,
+                contract=contract,
+                overwrite=overwrite,
+                parallel=parallel,
+                max_workers=max_workers,
+            )
+        if content is None and file_type == 'file':
+            return ToolResult(success=False, error="Provide either 'content' or 'sections' to write_file.")
+        content = content or ""
         try:
             is_valid, err = validate_path(file_path)
             if not is_valid:
@@ -481,6 +507,255 @@ class WriteFileTool(BaseTool):
 
         except Exception as e:
             return ToolResult(success=False, error=f"Failed to create file/directory: {e}")
+
+    def _generate_section(
+        self,
+        factory,
+        path: str,
+        contract: str,
+        sections: List[Dict[str, Any]],
+        idx: int,
+        ext: str,
+        check_cancel=None,
+    ) -> Dict[str, Any]:
+        t0 = time.monotonic()
+        llm, should_close = factory()
+        accumulated = ""
+        continuations = 0
+        reasoning_override: Optional[str] = None
+        force_direct = False
+        try:
+            for _attempt in range(_MAX_SECTION_CONTINUATIONS + 2):
+                if check_cancel is not None:
+                    check_cancel()
+                tail = accumulated[-1200:] if accumulated else None
+                messages = _build_section_messages(
+                    path, contract, sections, idx,
+                    continuation_tail=tail, force_direct=force_direct,
+                )
+                try:
+                    raw, finish_reason = _invoke_chunk_llm(
+                        llm, messages,
+                        reasoning=reasoning_override,
+                        check_cancel=check_cancel,
+                    )
+                except Exception as exc:
+                    if type(exc).__name__ != "IncompleteOutput":
+                        raise
+                    partial_raw = str(getattr(exc, "partial_text", "") or "")
+                    had_think = "<think>" in partial_raw.lower() or "</think>" in partial_raw.lower()
+                    partial, _rz = extract_think(partial_raw)
+                    if had_think and not accumulated:
+                        partial = partial.lstrip("\r\n")
+                    partial = _strip_outer_fence(partial, ext)
+                    if had_think and not accumulated:
+                        partial = partial.lstrip("\r\n")
+                    if partial.strip():
+                        accumulated = (accumulated + _stitch_overlap(accumulated, partial)) if accumulated else partial
+                        continuations += 1
+                        if continuations > _MAX_SECTION_CONTINUATIONS:
+                            raise RuntimeError(
+                                f"section {idx + 1} still hit output limit after {continuations} continuation(s)"
+                            ) from exc
+                        force_direct = True
+                        continue
+                    if not force_direct:
+                        reasoning_override = "low"
+                        force_direct = True
+                        continue
+                    raise RuntimeError(
+                        f"section {idx + 1} hit output limit with no usable text ({exc})"
+                    ) from exc
+
+                had_think = "<think>" in raw.lower() or "</think>" in raw.lower()
+                visible, _rz = extract_think(raw)
+                if had_think and not accumulated:
+                    visible = visible.lstrip("\r\n")
+                visible = _strip_outer_fence(visible, ext)
+                if had_think and not accumulated:
+                    visible = visible.lstrip("\r\n")
+                accumulated = (accumulated + _stitch_overlap(accumulated, visible)) if accumulated else visible
+                if finish_reason in ("length", "max_tokens", "max_tokens_reached", "token_limit"):
+                    continuations += 1
+                    if continuations > _MAX_SECTION_CONTINUATIONS:
+                        raise RuntimeError(
+                            f"section {idx + 1} remained truncated after {continuations} continuation(s)"
+                        )
+                    force_direct = True
+                    continue
+                if not accumulated.strip():
+                    raise RuntimeError(f"section {idx + 1} returned empty content")
+                elapsed = round(time.monotonic() - t0, 2)
+                lines = accumulated.count("\n") + (0 if accumulated.endswith("\n") else 1)
+                return {
+                    "index": idx,
+                    "title": str(sections[idx].get("title") or f"Section {idx + 1}").strip(),
+                    "text": accumulated,
+                    "lines": lines,
+                    "bytes": len(accumulated.encode("utf-8")),
+                    "continuations": continuations,
+                    "elapsed_s": elapsed,
+                }
+            raise RuntimeError(f"section {idx + 1} exceeded retry limit")
+        finally:
+            if should_close:
+                close = getattr(llm, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        logger.debug("Ignored exception in logicore/tools/filesystem.py:%d", 754, exc_info=True)
+
+    def _run_chunked(
+        self,
+        file_path: str,
+        sections: List[Any],
+        contract: str = "",
+        overwrite: bool = False,
+        parallel: bool = True,
+        max_workers: int = 4,
+    ) -> ToolResult:
+        try:
+            import json as _json  # noqa: F401
+        except Exception:
+            logger.debug("Ignored exception in logicore/tools/filesystem.py:%d", 768, exc_info=True)
+        if not isinstance(sections, list) or not sections:
+            return ToolResult(success=False, error="sections must be a non-empty array of section objects")
+        if len(sections) > _MAX_CHUNK_SECTIONS:
+            return ToolResult(success=False, error=f"too many sections ({len(sections)}); max is {_MAX_CHUNK_SECTIONS}")
+        clean_sections: List[Dict[str, Any]] = []
+        for i, item in enumerate(sections):
+            if hasattr(item, "model_dump"):
+                item = item.model_dump()
+            if not isinstance(item, dict):
+                return ToolResult(success=False, error=f"section {i + 1} must be an object with title/instructions")
+            title = str(item.get("title") or f"Section {i + 1}").strip()
+            instr = str(item.get("instructions") or "").strip()
+            if not instr and not title:
+                return ToolResult(success=False, error=f"section {i + 1} needs instructions")
+            clean_sections.append({**item, "title": title, "instructions": instr})
+
+        is_valid, err = validate_path(file_path)
+        if not is_valid:
+            return ToolResult(success=False, error=err)
+
+        tctx = get_tool_context()
+        factory = self._llm_factory or (getattr(tctx, "llm_factory", None) if tctx is not None else None)
+        if factory is None:
+            return ToolResult(success=False, error="write_file(sections=...) requires an active LLM caller (ToolContext.llm_factory)")
+        check_cancel = (tctx.extras.get("check_cancel") if tctx is not None and isinstance(tctx.extras, dict) else None)
+
+        abs_path = os.path.abspath(file_path)
+        if os.path.isdir(abs_path):
+            return ToolResult(success=False, error=f"'{file_path}' is a directory")
+        existed = os.path.exists(abs_path)
+        newline, bom = "\n", False
+        old_bytes = b""
+        if existed:
+            if not overwrite:
+                return ToolResult(
+                    success=False,
+                    error=f"'{file_path}' already exists. Call write_file with overwrite=true to replace it.",
+                )
+            try:
+                with open(abs_path, "rb") as fh:
+                    old_bytes = fh.read()
+            except OSError:
+                old_bytes = b""
+            try:
+                _, newline, bom = decode_text_file(abs_path)
+            except TextFileError:
+                newline, bom = "\n", False
+
+        ext = os.path.splitext(abs_path)[1].lower()
+        t_start = time.monotonic()
+        workers = max(1, min(_MAX_CHUNK_WORKERS, int(max_workers or 4)))
+        results: List[Optional[Dict[str, Any]]] = [None] * len(clean_sections)
+        errors: List[str] = []
+
+        if parallel and len(clean_sections) > 1 and workers > 1:
+            with ThreadPoolExecutor(max_workers=min(len(clean_sections), workers)) as pool:
+                futures = {
+                    idx: pool.submit(
+                        self._generate_section, factory, file_path, contract or "",
+                        clean_sections, idx, ext, check_cancel,
+                    )
+                    for idx in range(len(clean_sections))
+                }
+                for idx, fut in futures.items():
+                    try:
+                        results[idx] = fut.result()
+                    except Exception as exc:
+                        errors.append(f"section {idx + 1} ({clean_sections[idx]['title']}): {exc}")
+        else:
+            for idx in range(len(clean_sections)):
+                try:
+                    results[idx] = self._generate_section(
+                        factory, file_path, contract or "",
+                        clean_sections, idx, ext, check_cancel,
+                    )
+                except Exception as exc:
+                    errors.append(f"section {idx + 1} ({clean_sections[idx]['title']}): {exc}")
+
+        if errors:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"Chunked write to '{file_path}' aborted (file left unchanged). Failed section(s):\n"
+                    + "\n".join(f"- {e}" for e in errors)
+                    + "\nSplit failed section(s) smaller or retry with parallel=false / write_file(append=true)."
+                ),
+            )
+
+        pieces: List[str] = []
+        for item in results:
+            assert item is not None
+            chunk = item["text"].replace("\r\n", "\n")
+            if pieces and not pieces[-1].endswith("\n") and not chunk.startswith("\n"):
+                pieces.append("\n")
+            pieces.append(chunk)
+        full_text = "".join(pieces)
+        if full_text and not full_text.endswith("\n"):
+            full_text += "\n"
+        new_bytes = encode_text_file(full_text, newline, bom)
+        unchanged = existed and (old_bytes == new_bytes)
+        if not unchanged:
+            atomic_write_bytes(abs_path, new_bytes)
+            file_state_cache.invalidate(abs_path)
+        version = file_version(abs_path) or ""
+        total_lines = full_text.count("\n") + (0 if (full_text.endswith("\n") or not full_text) else 1)
+        _note_tracker_write(abs_path, version, total_lines, created=not existed, edit=False)
+        wall_s = round(time.monotonic() - t_start, 2)
+        sec_lines = []
+        for item in results:
+            assert item is not None
+            cont_note = f", {item['continuations']} cont." if item["continuations"] else ""
+            sec_lines.append(
+                f"  - [{item['index'] + 1}] {item['title']}: {item['lines']} lines, "
+                f"{_fmt_size(item['bytes'])}, {item['elapsed_s']}s{cont_note}"
+            )
+        syntax_warn = _syntax_check(abs_path, full_text)
+        mode = f"parallel ({min(len(clean_sections), workers)} workers)" if (parallel and len(clean_sections) > 1 and workers > 1) else "sequential"
+        msg = (
+            f"{'Overwrote' if existed else 'Created'} {file_path} via {len(clean_sections)} {mode} "
+            f"chunk(s) in {wall_s}s ({total_lines} lines, {_fmt_size(len(new_bytes))}, version {version}).\n"
+            + "\n".join(sec_lines)
+        )
+        if syntax_warn:
+            msg += f"\n{syntax_warn}"
+        return ToolResult(
+            success=True,
+            content=msg,
+            meta={
+                "path": path_key(abs_path),
+                "display": file_path,
+                "version": version,
+                "unchanged": unchanged,
+                "chunked": True,
+                "sections": len(clean_sections),
+                "parallel": bool(parallel and len(clean_sections) > 1 and workers > 1),
+            },
+        )
 
 
 # --- Chunked Parallel File Writer (ported from context_agent) ---
@@ -645,266 +920,6 @@ def _invoke_chunk_llm(
         raw = str(getattr(reply, "content", "") or "")
     return raw, getattr(reply, "finish_reason", None)
 
-
-class WriteFileChunkedTool(BaseTool):
-    name = "write_file_chunked"
-    description = (
-        "Generate a large file across multiple section requests (parallel by default), "
-        "auto-continue truncated sections, stitch boundaries, syntax-check .py/.json, and write atomically."
-    )
-    args_schema = WriteFileChunkedParams
-
-    def __init__(self, llm_factory=None):
-        self._llm_factory = llm_factory
-
-    def _generate_section(
-        self,
-        factory,
-        path: str,
-        contract: str,
-        sections: List[Dict[str, Any]],
-        idx: int,
-        ext: str,
-        check_cancel=None,
-    ) -> Dict[str, Any]:
-        t0 = time.monotonic()
-        llm, should_close = factory()
-        accumulated = ""
-        continuations = 0
-        reasoning_override: Optional[str] = None
-        force_direct = False
-        try:
-            for _attempt in range(_MAX_SECTION_CONTINUATIONS + 2):
-                if check_cancel is not None:
-                    check_cancel()
-                tail = accumulated[-1200:] if accumulated else None
-                messages = _build_section_messages(
-                    path, contract, sections, idx,
-                    continuation_tail=tail, force_direct=force_direct,
-                )
-                try:
-                    raw, finish_reason = _invoke_chunk_llm(
-                        llm, messages,
-                        reasoning=reasoning_override,
-                        check_cancel=check_cancel,
-                    )
-                except Exception as exc:
-                    if type(exc).__name__ != "IncompleteOutput":
-                        raise
-                    partial_raw = str(getattr(exc, "partial_text", "") or "")
-                    had_think = "<think>" in partial_raw.lower() or "</think>" in partial_raw.lower()
-                    partial, _rz = extract_think(partial_raw)
-                    if had_think and not accumulated:
-                        partial = partial.lstrip("\r\n")
-                    partial = _strip_outer_fence(partial, ext)
-                    if had_think and not accumulated:
-                        partial = partial.lstrip("\r\n")
-                    if partial.strip():
-                        accumulated = (accumulated + _stitch_overlap(accumulated, partial)) if accumulated else partial
-                        continuations += 1
-                        if continuations > _MAX_SECTION_CONTINUATIONS:
-                            raise RuntimeError(
-                                f"section {idx + 1} still hit output limit after {continuations} continuation(s)"
-                            ) from exc
-                        force_direct = True
-                        continue
-                    if not force_direct:
-                        reasoning_override = "low"
-                        force_direct = True
-                        continue
-                    raise RuntimeError(
-                        f"section {idx + 1} hit output limit with no usable text ({exc})"
-                    ) from exc
-
-                had_think = "<think>" in raw.lower() or "</think>" in raw.lower()
-                visible, _rz = extract_think(raw)
-                if had_think and not accumulated:
-                    visible = visible.lstrip("\r\n")
-                visible = _strip_outer_fence(visible, ext)
-                if had_think and not accumulated:
-                    visible = visible.lstrip("\r\n")
-                accumulated = (accumulated + _stitch_overlap(accumulated, visible)) if accumulated else visible
-                if finish_reason in ("length", "max_tokens", "max_tokens_reached", "token_limit"):
-                    continuations += 1
-                    if continuations > _MAX_SECTION_CONTINUATIONS:
-                        raise RuntimeError(
-                            f"section {idx + 1} remained truncated after {continuations} continuation(s)"
-                        )
-                    force_direct = True
-                    continue
-                if not accumulated.strip():
-                    raise RuntimeError(f"section {idx + 1} returned empty content")
-                elapsed = round(time.monotonic() - t0, 2)
-                lines = accumulated.count("\n") + (0 if accumulated.endswith("\n") else 1)
-                return {
-                    "index": idx,
-                    "title": str(sections[idx].get("title") or f"Section {idx + 1}").strip(),
-                    "text": accumulated,
-                    "lines": lines,
-                    "bytes": len(accumulated.encode("utf-8")),
-                    "continuations": continuations,
-                    "elapsed_s": elapsed,
-                }
-            raise RuntimeError(f"section {idx + 1} exceeded retry limit")
-        finally:
-            if should_close:
-                close = getattr(llm, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        logger.debug("Ignored exception in logicore/tools/filesystem.py:%d", 754, exc_info=True)
-
-    def run(
-        self,
-        file_path: str,
-        sections: List[Any],
-        contract: str = "",
-        overwrite: bool = False,
-        parallel: bool = True,
-        max_workers: int = 4,
-    ) -> ToolResult:
-        try:
-            import json as _json  # noqa: F401
-        except Exception:
-            logger.debug("Ignored exception in logicore/tools/filesystem.py:%d", 768, exc_info=True)
-        if not isinstance(sections, list) or not sections:
-            return ToolResult(success=False, error="sections must be a non-empty array of section objects")
-        if len(sections) > _MAX_CHUNK_SECTIONS:
-            return ToolResult(success=False, error=f"too many sections ({len(sections)}); max is {_MAX_CHUNK_SECTIONS}")
-        clean_sections: List[Dict[str, Any]] = []
-        for i, item in enumerate(sections):
-            if hasattr(item, "model_dump"):
-                item = item.model_dump()
-            if not isinstance(item, dict):
-                return ToolResult(success=False, error=f"section {i + 1} must be an object with title/instructions")
-            title = str(item.get("title") or f"Section {i + 1}").strip()
-            instr = str(item.get("instructions") or "").strip()
-            if not instr and not title:
-                return ToolResult(success=False, error=f"section {i + 1} needs instructions")
-            clean_sections.append({**item, "title": title, "instructions": instr})
-
-        is_valid, err = validate_path(file_path)
-        if not is_valid:
-            return ToolResult(success=False, error=err)
-
-        tctx = get_tool_context()
-        factory = self._llm_factory or (getattr(tctx, "llm_factory", None) if tctx is not None else None)
-        if factory is None:
-            return ToolResult(success=False, error="write_file_chunked requires an active LLM caller (ToolContext.llm_factory)")
-        check_cancel = (tctx.extras.get("check_cancel") if tctx is not None and isinstance(tctx.extras, dict) else None)
-
-        abs_path = os.path.abspath(file_path)
-        if os.path.isdir(abs_path):
-            return ToolResult(success=False, error=f"'{file_path}' is a directory")
-        existed = os.path.exists(abs_path)
-        newline, bom = "\n", False
-        old_bytes = b""
-        if existed:
-            if not overwrite:
-                return ToolResult(
-                    success=False,
-                    error=f"'{file_path}' already exists. Call write_file_chunked with overwrite=true to replace it.",
-                )
-            try:
-                with open(abs_path, "rb") as fh:
-                    old_bytes = fh.read()
-            except OSError:
-                old_bytes = b""
-            try:
-                _, newline, bom = decode_text_file(abs_path)
-            except TextFileError:
-                newline, bom = "\n", False
-
-        ext = os.path.splitext(abs_path)[1].lower()
-        t_start = time.monotonic()
-        workers = max(1, min(_MAX_CHUNK_WORKERS, int(max_workers or 4)))
-        results: List[Optional[Dict[str, Any]]] = [None] * len(clean_sections)
-        errors: List[str] = []
-
-        if parallel and len(clean_sections) > 1 and workers > 1:
-            with ThreadPoolExecutor(max_workers=min(len(clean_sections), workers)) as pool:
-                futures = {
-                    idx: pool.submit(
-                        self._generate_section, factory, file_path, contract or "",
-                        clean_sections, idx, ext, check_cancel,
-                    )
-                    for idx in range(len(clean_sections))
-                }
-                for idx, fut in futures.items():
-                    try:
-                        results[idx] = fut.result()
-                    except Exception as exc:
-                        errors.append(f"section {idx + 1} ({clean_sections[idx]['title']}): {exc}")
-        else:
-            for idx in range(len(clean_sections)):
-                try:
-                    results[idx] = self._generate_section(
-                        factory, file_path, contract or "",
-                        clean_sections, idx, ext, check_cancel,
-                    )
-                except Exception as exc:
-                    errors.append(f"section {idx + 1} ({clean_sections[idx]['title']}): {exc}")
-
-        if errors:
-            return ToolResult(
-                success=False,
-                error=(
-                    f"Chunked write to '{file_path}' aborted (file left unchanged). Failed section(s):\n"
-                    + "\n".join(f"- {e}" for e in errors)
-                    + "\nSplit failed section(s) smaller or retry with parallel=false / write_file(append=true)."
-                ),
-            )
-
-        pieces: List[str] = []
-        for item in results:
-            assert item is not None
-            chunk = item["text"].replace("\r\n", "\n")
-            if pieces and not pieces[-1].endswith("\n") and not chunk.startswith("\n"):
-                pieces.append("\n")
-            pieces.append(chunk)
-        full_text = "".join(pieces)
-        if full_text and not full_text.endswith("\n"):
-            full_text += "\n"
-        new_bytes = encode_text_file(full_text, newline, bom)
-        unchanged = existed and (old_bytes == new_bytes)
-        if not unchanged:
-            atomic_write_bytes(abs_path, new_bytes)
-            file_state_cache.invalidate(abs_path)
-        version = file_version(abs_path) or ""
-        total_lines = full_text.count("\n") + (0 if (full_text.endswith("\n") or not full_text) else 1)
-        _note_tracker_write(abs_path, version, total_lines, created=not existed, edit=False)
-        wall_s = round(time.monotonic() - t_start, 2)
-        sec_lines = []
-        for item in results:
-            assert item is not None
-            cont_note = f", {item['continuations']} cont." if item["continuations"] else ""
-            sec_lines.append(
-                f"  - [{item['index'] + 1}] {item['title']}: {item['lines']} lines, "
-                f"{_fmt_size(item['bytes'])}, {item['elapsed_s']}s{cont_note}"
-            )
-        syntax_warn = _syntax_check(abs_path, full_text)
-        mode = f"parallel ({min(len(clean_sections), workers)} workers)" if (parallel and len(clean_sections) > 1 and workers > 1) else "sequential"
-        msg = (
-            f"{'Overwrote' if existed else 'Created'} {file_path} via {len(clean_sections)} {mode} "
-            f"chunk(s) in {wall_s}s ({total_lines} lines, {_fmt_size(len(new_bytes))}, version {version}).\n"
-            + "\n".join(sec_lines)
-        )
-        if syntax_warn:
-            msg += f"\n{syntax_warn}"
-        return ToolResult(
-            success=True,
-            content=msg,
-            meta={
-                "path": path_key(abs_path),
-                "display": file_path,
-                "version": version,
-                "unchanged": unchanged,
-                "chunked": True,
-                "sections": len(clean_sections),
-                "parallel": bool(parallel and len(clean_sections) > 1 and workers > 1),
-            },
-        )
 
 class EditFileTool(BaseTool):
     name = "edit_file"

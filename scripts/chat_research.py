@@ -46,6 +46,8 @@ async def main() -> None:
     p = argparse.ArgumentParser(description="Research SmartAgent with custom prompt and tracing")
     p.add_argument("--provider", default=os.environ.get("PROVIDER", "ollama"))
     p.add_argument("--model", default=os.environ.get("MODEL", "nemotron-3-ultra:cloud"))
+    p.add_argument("--api-key", default=os.environ.get("API_KEY"))
+    p.add_argument("--endpoint", default=os.environ.get("ENDPOINT"))
     p.add_argument("--max-iterations", type=int, default=60)
     p.add_argument("--no-trace", action="store_true")
     p.add_argument("--debug", action="store_true")
@@ -54,6 +56,8 @@ async def main() -> None:
     agent = SmartAgent(
         provider=args.provider,
         model=args.model,
+        api_key=args.api_key,
+        endpoint=args.endpoint,
         system_prompt=SYSTEM_PROMPT,
         max_iterations=args.max_iterations,
     ).configure_telemetry(telemetry=True, debug=args.debug)

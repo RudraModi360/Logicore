@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from .base import BaseTool, ToolResult, get_tool_context
 from logicore.runtime.context.experiment.storage.session_store import _compile_query, _match_text
-from logicore.runtime.context.experiment.utilities.text import clip
+from logicore.utils.text import clip
 
 
 def _allocate_sections(sections: List[Tuple[str, List[str], float]], budget: int) -> List[str]:

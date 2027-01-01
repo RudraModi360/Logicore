@@ -88,7 +88,7 @@ class BackgroundProcessManager:
     - List all running processes
     """
     
-    def __init__(self):
+    def __init__(self, max_stopped_processes: int = 50, stopped_ttl_seconds: float = 3600.0):
         self._processes: Dict[str, subprocess.Popen] = {}
         self._process_info: Dict[str, Dict[str, Any]] = {}
         self._output_buffers: Dict[str, Dict[str, queue.Queue]] = {}
@@ -97,6 +97,74 @@ class BackgroundProcessManager:
         self._lock = threading.Lock()
         self._counter = 0
         self._max_log_lines = 1000  # Max lines to keep per stream (stdout/stderr)
+        self._max_stopped_processes = max(0, int(max_stopped_processes))
+        self._stopped_ttl_seconds = max(0.0, float(stopped_ttl_seconds))
+
+    def _evict_entry_locked(self, proc_id: str) -> None:
+        self._processes.pop(proc_id, None)
+        self._process_info.pop(proc_id, None)
+        self._output_buffers.pop(proc_id, None)
+        self._output_logs.pop(proc_id, None)
+        self._reader_threads.pop(proc_id, None)
+
+    def _prune_stopped_locked(
+        self,
+        *,
+        max_entries: Optional[int] = None,
+        max_age_seconds: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> int:
+        """Reap exited Popen handles and evict stale stopped/killed entries."""
+        ts = time.time() if now is None else now
+        limit = self._max_stopped_processes if max_entries is None else max(0, int(max_entries))
+        ttl = self._stopped_ttl_seconds if max_age_seconds is None else max(0.0, float(max_age_seconds))
+
+        stopped: List[tuple[float, str]] = []
+        for proc_id, info in list(self._process_info.items()):
+            process = self._processes.get(proc_id)
+            if process is not None:
+                poll = process.poll()
+                if poll is not None:
+                    if info.get("status") != "killed":
+                        info["status"] = "stopped"
+                    info["exit_code"] = poll
+                    info.setdefault("stopped_at", ts)
+                    # Release Popen handle once exited; recent logs stay in _output_logs
+                    self._processes.pop(proc_id, None)
+            if info.get("status") in ("stopped", "killed"):
+                stopped_at = float(info.get("stopped_at") or info.get("started_at") or 0.0)
+                stopped.append((stopped_at, proc_id))
+
+        evicted = 0
+        remaining: List[tuple[float, str]] = []
+        for stopped_at, proc_id in stopped:
+            if ttl > 0 and (ts - stopped_at) > ttl:
+                self._evict_entry_locked(proc_id)
+                evicted += 1
+            else:
+                remaining.append((stopped_at, proc_id))
+
+        if len(remaining) > limit:
+            remaining.sort(key=lambda item: item[0])
+            excess = len(remaining) - limit
+            for _, proc_id in remaining[:excess]:
+                self._evict_entry_locked(proc_id)
+                evicted += 1
+
+        return evicted
+
+    def prune_stopped(
+        self,
+        *,
+        max_entries: Optional[int] = None,
+        max_age_seconds: Optional[float] = None,
+    ) -> int:
+        """Manually prune completed/killed background process records."""
+        with self._lock:
+            return self._prune_stopped_locked(
+                max_entries=max_entries,
+                max_age_seconds=max_age_seconds,
+            )
     
     def _reader_thread(self, proc_id: str, stream_name: str, stream):
         """Background thread to read output from a process stream."""
@@ -141,6 +209,7 @@ class BackgroundProcessManager:
             Process ID string (e.g., "bg_1_1234567890")
         """
         with self._lock:
+            self._prune_stopped_locked()
             self._counter += 1
             proc_id = f"bg_{self._counter}_{int(time.time())}"
         
@@ -334,6 +403,7 @@ class BackgroundProcessManager:
     def list_processes(self) -> List[Dict[str, Any]]:
         """List all tracked background processes."""
         with self._lock:
+            self._prune_stopped_locked()
             result = []
             for proc_id, info in self._process_info.items():
                 process = self._processes.get(proc_id)
@@ -342,6 +412,7 @@ class BackgroundProcessManager:
                     if poll is not None:
                         info["status"] = "stopped"
                         info["exit_code"] = poll
+                        info.setdefault("stopped_at", time.time())
                     else:
                         info["status"] = "running"
                 # Add output line counts
@@ -370,6 +441,9 @@ class BackgroundProcessManager:
             with self._lock:
                 if proc_id in self._process_info:
                     self._process_info[proc_id]["status"] = "killed"
+                    self._process_info[proc_id]["stopped_at"] = time.time()
+                self._processes.pop(proc_id, None)
+                self._prune_stopped_locked()
             return True
         except Exception:
             return False
@@ -1324,306 +1398,3 @@ class _BashEngine(BaseTool):
                     error_msg += "\n  - cat (instead of Get-Content)"
             
             return ToolResult(success=False, error=error_msg)
-
-
-# --- Process Management Tools ---
-
-class ListProcessesParams(BaseModel):
-    pass
-
-class ListProcessesTool(BaseTool):
-    """
-    List all background processes started by the agent.
-    
-    Shows process ID, command, status, and other info.
-    Use with kill_process to manage background tasks.
-    """
-    name = "list_processes"
-    description = (
-        "List all background processes started by the agent. "
-        "Shows process ID, command, status, and other info. "
-        "Use with kill_process to manage background tasks."
-    )
-    args_schema = ListProcessesParams
-
-    def is_read_only(self, args=None) -> bool:
-        return True
-
-    def is_concurrency_safe(self, args=None) -> bool:
-        return True
-
-    def run(self) -> ToolResult:
-        processes = background_manager.list_processes()
-        if not processes:
-            return ToolResult(success=True, content="No background processes running.")
-        
-        lines = ["Background Processes:"]
-        for proc in processes:
-            status_icon = "🟢" if proc.get("status") == "running" else "🔴"
-            lines.append(
-                f"{status_icon} ID: {proc['id']} | PID: {proc.get('pid', 'N/A')} | "
-                f"Status: {proc.get('status', 'unknown')} | "
-                f"Command: {proc.get('command', 'N/A')[:80]}"
-            )
-        
-        return ToolResult(success=True, content="\n".join(lines))
-
-
-class KillProcessParams(BaseModel):
-    process_id: str = Field(
-        ..., 
-        description='The background process ID to kill (e.g., "bg_1_1234567890")'
-    )
-
-class KillProcessTool(BaseTool):
-    """
-    Kill a background process by its ID.
-    
-    Use list_processes to get the process IDs first.
-    """
-    name = "kill_process"
-    description = (
-        "Kill a background process by its ID. "
-        "Use list_processes to get the process IDs first."
-    )
-    args_schema = KillProcessParams
-
-    def run(self, process_id: str) -> ToolResult:
-        success = background_manager.kill_process(process_id)
-        if success:
-            return ToolResult(success=True, content=f"Process {process_id} killed successfully.")
-        else:
-            return ToolResult(
-                success=False, 
-                error=f"Failed to kill process {process_id}. It may not exist or already be stopped."
-            )
-
-
-class GetProcessInfoParams(BaseModel):
-    process_id: str = Field(
-        ..., 
-        description='The background process ID to get info about'
-    )
-
-class GetProcessInfoTool(BaseTool):
-    """
-    Get detailed information about a specific background process.
-    
-    Use list_processes to get the process IDs first.
-    """
-    name = "get_process_info"
-    description = (
-        "Get detailed information about a specific background process. "
-        "Use list_processes to get the process IDs first."
-    )
-    args_schema = GetProcessInfoParams
-
-    def is_read_only(self, args=None) -> bool:
-        return True
-
-    def is_concurrency_safe(self, args=None) -> bool:
-        return True
-
-    def run(self, process_id: str) -> ToolResult:
-        info = background_manager.get_process_info(process_id)
-        if not info:
-            return ToolResult(
-                success=False, 
-                error=f"Process {process_id} not found."
-            )
-        
-        lines = [f"Process Info for {process_id}:"]
-        for key, value in info.items():
-            lines.append(f"  {key}: {value}")
-        
-        return ToolResult(success=True, content="\n".join(lines))
-
-
-# --- Process Output Viewing Tools ---
-
-class GetProcessOutputParams(BaseModel):
-    process_id: str = Field(
-        ..., 
-        description='The background process ID to get output from'
-    )
-    stream: str = Field(
-        "both",
-        description='Which output stream to view: "stdout", "stderr", or "both" (default: "both")'
-    )
-    last_n_lines: int = Field(
-        50,
-        description='Number of recent lines to return (0 = all lines). Default: 50'
-    )
-
-class GetProcessOutputTool(BaseTool):
-    """
-    View output (stdout/stderr) from a background process.
-    
-    Use this to see what a background server or command has printed.
-    By default shows the last 50 lines of combined output.
-    
-    Example use cases:
-    - Check server logs after starting uvicorn/flask/fastapi
-    - View test output from a background test runner
-    - See error messages from a failed background process
-    """
-    name = "get_process_output"
-    description = (
-        "View output (stdout/stderr) from a background process. "
-        "Use this to see what a background server or command has printed. "
-        "By default shows the last 50 lines of combined output."
-    )
-    args_schema = GetProcessOutputParams
-
-    def is_read_only(self, args=None) -> bool:
-        return True
-
-    def is_concurrency_safe(self, args=None) -> bool:
-        return True
-
-    def run(self, process_id: str, stream: str = "both", last_n_lines: int = 50) -> ToolResult:
-        output = background_manager.get_process_output(process_id, stream=stream, last_n_lines=last_n_lines)
-        
-        if "error" in output:
-            return ToolResult(success=False, error=output["error"])
-        
-        lines = [f"=== Process Output: {process_id} ==="]
-        lines.append(f"Command: {output.get('command', 'N/A')}")
-        lines.append(f"Status: {output.get('status', 'unknown')}")
-        lines.append(f"PID: {output.get('pid', 'N/A')}")
-        lines.append("=" * 50)
-        
-        if stream in ("stdout", "both"):
-            stdout = output.get("stdout", [])
-            stdout_total = output.get("stdout_line_count", 0)
-            lines.append(f"\n--- STDOUT ({len(stdout)} of {stdout_total} lines) ---")
-            if stdout:
-                lines.extend(stdout)
-            else:
-                lines.append("(no stdout output)")
-        
-        if stream in ("stderr", "both"):
-            stderr = output.get("stderr", [])
-            stderr_total = output.get("stderr_line_count", 0)
-            lines.append(f"\n--- STDERR ({len(stderr)} of {stderr_total} lines) ---")
-            if stderr:
-                lines.extend(stderr)
-            else:
-                lines.append("(no stderr output)")
-        
-        return ToolResult(success=True, content="\n".join(lines))
-
-
-class TailProcessOutputParams(BaseModel):
-    process_id: str = Field(
-        ..., 
-        description='The background process ID to tail output from'
-    )
-    lines: int = Field(
-        20,
-        description='Number of recent lines to show (default: 20)'
-    )
-
-class TailProcessOutputTool(BaseTool):
-    """
-    View the last N lines of a background process output (like Unix tail -f).
-    
-    Quick way to see recent activity of a background process.
-    Shows interleaved stdout and stderr with timestamps.
-    """
-    name = "tail_process_output"
-    description = (
-        "View the last N lines of a background process output (like Unix tail). "
-        "Quick way to see recent activity of a background process."
-    )
-    args_schema = TailProcessOutputParams
-
-    def is_read_only(self, args=None) -> bool:
-        return True
-
-    def is_concurrency_safe(self, args=None) -> bool:
-        return True
-
-    def run(self, process_id: str, lines: int = 20) -> ToolResult:
-        output = background_manager.tail_output(process_id, lines=lines)
-        return ToolResult(success=True, content=output)
-
-
-class WatchProcessParams(BaseModel):
-    process_id: str = Field(
-        ..., 
-        description='The background process ID to watch'
-    )
-    duration: int = Field(
-        5,
-        description='Seconds to watch for new output (default: 5)'
-    )
-
-class WatchProcessTool(BaseTool):
-    """
-    Watch live output from a background process for a few seconds.
-    
-    Similar to 'tail -f' - captures new output as it happens.
-    Useful for monitoring a server starting up or watching real-time logs.
-    """
-    name = "watch_process"
-    description = (
-        "Watch live output from a background process for a few seconds. "
-        "Captures new output as it happens. Good for monitoring startup."
-    )
-    args_schema = WatchProcessParams
-
-    def run(self, process_id: str, duration: int = 5) -> ToolResult:
-        collected_output = []
-        
-        # Check if process exists
-        info = background_manager.get_process_info(process_id)
-        if not info:
-            return ToolResult(success=False, error=f"Process {process_id} not found")
-        
-        start_time = time.time()
-        lines_found = 0
-        
-        while time.time() - start_time < duration:
-            # Check stdout
-            line = background_manager.get_live_output(process_id, "stdout", timeout=0.5)
-            if line:
-                collected_output.append(f"[stdout] {line}")
-                lines_found += 1
-                continue
-            
-            # Check stderr
-            line = background_manager.get_live_output(process_id, "stderr", timeout=0.5)
-            if line:
-                collected_output.append(f"[stderr] {line}")
-                lines_found += 1
-                continue
-            
-            # Check if process ended
-            current_info = background_manager.get_process_info(process_id)
-            if current_info.get("status") in ("stopped", "killed"):
-                break
-        
-        # Also get any buffered output
-        output = background_manager.get_process_output(process_id, stream="both", last_n_lines=10)
-        
-        lines = [f"=== Watching Process: {process_id} ==="]
-        lines.append(f"Status: {info.get('status', 'unknown')}")
-        lines.append(f"Duration: {duration}s | New lines captured: {lines_found}")
-        lines.append("=" * 50)
-        
-        if collected_output:
-            lines.append("\n--- Live Output ---")
-            lines.extend(collected_output)
-        else:
-            lines.append("\n(No new output during watch period)")
-        
-        # Show last few lines of existing output
-        if output.get("stdout") or output.get("stderr"):
-            lines.append("\n--- Recent Buffered Output ---")
-            for line in output.get("stdout", [])[-5:]:
-                lines.append(f"[stdout] {line}")
-            for line in output.get("stderr", [])[-5:]:
-                lines.append(f"[stderr] {line}")
-        
-        return ToolResult(success=True, content="\n".join(lines))

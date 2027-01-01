@@ -54,7 +54,6 @@ class ApprovalDecision(Enum):
 # per-session decision rather than a per-call prompt.
 _NETWORK_EGRESS_TOOLS = {
     "web_search",
-    "image_search",
     "url_fetch",
 }
 
@@ -64,7 +63,6 @@ _NETWORK_EGRESS_TOOLS = {
 _NON_CACHABLE_TOOLS = {
     "delete_file",
     "bash",
-    "git_command"
 }
 
 # Read-only or filesystem tools whose outputs are bound to per-session storage,
@@ -74,7 +72,6 @@ _SESSION_SCOPED_TOOLS = {
     "view_image",
     "read_file",
     "write_file",
-    "write_file_chunked",
     "edit_file",
     "list_files",
     "search_files",
@@ -156,7 +153,7 @@ def classify_tool_risk(
 
     # Built-in dangerous / approval-gated lists MUST take precedence over
     # heuristic BaseTool.is_read_only() so bash and network_egress tools
-    # (web_search, url_fetch, image_search) can never bypass approval gates.
+    # (web_search, url_fetch) can never bypass approval gates.
     if name in DANGEROUS_TOOLS:
         return "critical", "built-in DANGEROUS_TOOLS"
     if name in APPROVAL_REQUIRED_TOOLS:
@@ -459,7 +456,7 @@ class ToolExecutor:
             prompt = "Allow internet access for this session? (yes/no): "
             while True:
                 try:
-                    response = input(prompt).strip().lower()
+                    response = (await asyncio.to_thread(input, prompt)).strip().lower()
                     if response in ('yes', 'y'):
                         return ApprovalDecision.ALLOW_SESSION
                     elif response in ('no', 'n'):
@@ -483,7 +480,7 @@ class ToolExecutor:
 
         while True:
             try:
-                response = input(prompt).strip().lower()
+                response = (await asyncio.to_thread(input, prompt)).strip().lower()
                 if response in ('yes', 'y'):
                     return ApprovalDecision.ALLOW_ONCE
                 elif response in ('all', 'a'):

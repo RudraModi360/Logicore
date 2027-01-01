@@ -1,8 +1,8 @@
 # Built-In Tools, Presets & Schema Budget (`ToolRegistry`)
 
-Logicore V3 ships with a modular catalog of **46 built-in tools** organized into **7 `TOOL_PRESETS`**, **14 `TOOL_CATEGORIES`**, **3 security risk tiers**, and a **progressive schema budget gate (`ToolBudgetConfig`)**. Global registries initialize lazily via PEP 562 so `import logicore` triggers zero tool-constructor side effects.
+Logicore V3 ships with a modular catalog of **18 built-in tools** organized into **6 `TOOL_PRESETS`**, **7 `TOOL_CATEGORIES`**, **3 security risk tiers**, and a **progressive schema budget gate (`ToolBudgetConfig`)**. Global registries initialize lazily via PEP 562 so `import logicore` triggers zero tool-constructor side effects.
 
-> **Per-Tool Reference**: Looking for exact arguments, safety flags, internal mechanics, or troubleshooting for a specific tool? Browse all 46 individual tool specs in **[Built-In Tools Reference (`docs/tools/builtin/`)](./builtin/README.md)**.
+> **Per-Tool Reference**: Looking for exact arguments, safety flags, internal mechanics, or troubleshooting for a specific tool? Browse all 18 individual tool specs in **[Built-In Tools Reference (`docs/tools/builtin/`)](./builtin/README.md)**.
 
 ## Installation
 
@@ -19,7 +19,7 @@ pip install "logicore[all]"
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `preset` | `str \| None` | `None` | Named preset from `TOOL_PRESETS` (`lightweight`, `smart`, `copilot`, `chatbot`, `full`, `minimal`, `webdev`). |
+| `preset` | `str \| None` | `None` | Named preset from `TOOL_PRESETS` (`chatbot`, `smart`, `copilot`, `mcp`, `minimal`, `full`). |
 | `enabled_tools` | `list[str] \| None` | `None` | Explicit list of built-in tool names to register (overrides `preset`). |
 | `disabled_tools` | `list[str] \| None` | `None` | Tool names to exclude after resolving `preset` or `enabled_tools`. |
 
@@ -41,53 +41,47 @@ pip install "logicore[all]"
 
 ## Configuration Parameters
 
-### All 7 Built-In `TOOL_PRESETS`
+### All 6 Built-In `TOOL_PRESETS`
 
 | Preset | Included Tools | Intended Use |
 | :--- | :--- | :--- |
-| **`minimal`** | `read_file`, `write_file`, `edit_file`, `list_files`, `bash` | Bare-bones local file and shell workflows. |
-| **`chatbot`** | `web_search`, `datetime`, task tools (`task_*`), plan tools (`enter_plan_mode`, `submit_plan`, `view_plan`), `load_skill` | General QA without local filesystem writes or shell execution. |
-| **`webdev`** | `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `search_text`, `bash`, `list_processes`, `kill_process`, `get_process_output`, `web_search`, `url_fetch` | Web development with background dev-server process management. |
-| **`lightweight`** | Filesystem (`read_file`, `write_file`, `write_file_chunked`, `edit_file`, `list_files`, `search_files`, `search_text`), `view_image`, `bash`, all 6 process tools, `web_search`, `git_command` | Fast coding/ops loop without cron, media, or document tools. |
-| **`copilot`** | `CopilotAgent` default: full filesystem (incl. `delete_file`), `view_image`, `bash`, 3 process tools, `git_command`, `web_search`, `url_fetch`, 5 task tools, 5 working-memory tools, 3 plan tools, `load_skill` | Software engineering, code review, and repository edits. |
-| **`smart`** | `SmartAgent` default: `bash`, `datetime`, `notes`, `think`, full filesystem, `view_image`, 3 process tools, `web_search`, `image_search`, 4 cron tools, `read_document`, `convert_document`, `git_command`, `media_search`, 5 task tools, 5 working-memory tools, 3 plan tools, `load_skill` | General-purpose autonomous assistant toolkit. |
-| **`full`** | `"__all__"` — every registered built-in tool | Full capability suite. |
+| **`chatbot`** | `web_search`, `url_fetch`, `datetime` | `BasicAgent` default: lightweight QA & live lookup without shell, filesystem, or planning bloat (**3 tools**). |
+| **`minimal`** | `read_file`, `write_file`, `edit_file`, `list_files`, `bash` | Bare coding/automation kernel for custom `Agent()` (**5 tools**). |
+| **`smart`** | Filesystem (`read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `search_text`), `bash`, `web_search`, `url_fetch`, `view_image`, unified working memory (`update_plan`, `mark_milestone`, `save_note`, `search_history`, `read_history`), `load_skill` | `SmartAgent` default: general-purpose autonomous assistant (**16 tools**). |
+| **`copilot`** | All 16 `smart` tools + `delete_file` | `CopilotAgent` default: full codebase CRUD & software engineering specialist (**17 tools**). |
+| **`mcp`** | Mirrors `smart` (`list(TOOL_PRESETS["smart"])`) | `MCPAgent` default: `SmartAgent` parity + dynamic MCP server tools (**16 built-in tools**, `tool_threshold=15`). |
+| **`full`** | `"__all__"` — every registered built-in tool | Full capability suite (**18 tools**). |
 
-### All 14 `TOOL_CATEGORIES`
+> **Consolidated:** Plan Mode (`enter_plan_mode`, `submit_plan`, `exit_plan_mode`, `update_plan_progress`, `view_plan`), LLM-facing task tools (`task_create`, `task_get`, `task_update`, `task_list`, `task_next`), process/cron/git tools, `write_file_chunked` (merged into `write_file`), `notes`, `think`, `convert_document`, `read_document`, `image_search`, `media_search`, `merge_pdfs`, `split_pdf`, and `verify_plan_execution` have been removed. Unified compaction-proof planning & recall runs exclusively through `logicore/tools/memory.py` (`update_plan`, `mark_milestone`, `save_note`, `search_history`, `read_history`).
 
-Pass category names directly to `agent.configure_tools(tools=["filesystem", "git"])` — `resolve_tools()` expands each category automatically:
+### All 7 `TOOL_CATEGORIES`
+
+Pass category names directly to `agent.configure_tools(tools=["filesystem", "web"])` — `resolve_tools()` expands each category automatically:
 
 | Category | Expanded Tool Names |
 | :--- | :--- |
-| `filesystem` | `read_file`, `write_file`, `write_file_chunked`, `edit_file`, `delete_file`, `list_files`, `search_files`, `search_text` |
+| `filesystem` | `read_file`, `write_file`, `edit_file`, `delete_file`, `list_files`, `search_files`, `search_text` |
 | `memory` | `update_plan`, `mark_milestone`, `save_note`, `search_history`, `read_history` |
-| `execution` | `bash` *(auto-detects inline Python code; no separate python tool)* |
-| `process` | `list_processes`, `kill_process`, `get_process_info`, `get_process_output`, `tail_process_output`, `watch_process` |
-| `web` | `web_search`, `image_search`, `url_fetch` |
-| `git` | `git_command` |
-| `document` | `read_document`, `convert_document` |
+| `execution` | `bash` |
+| `web` | `web_search`, `url_fetch` |
 | `vision` | `view_image` |
-| `media` | `media_search` |
-| `cron` | `add_cron_job`, `list_cron_jobs`, `remove_cron_job`, `get_crons` |
-| `smart` | `bash`, `datetime`, `notes`, `think` |
-| `plan` | `enter_plan_mode`, `submit_plan`, `exit_plan_mode`, `update_plan_progress`, `view_plan` |
-| `task` | `task_create`, `task_get`, `task_update`, `task_list`, `task_next` |
+| `datetime` | `datetime` |
 | `skill` | `load_skill` |
 
 ### Built-In Risk Classification Sets & `ALWAYS_ON_TOOLS`
 
 | Set | Tools | Policy Effect |
 | :--- | :--- | :--- |
-| **`SAFE_TOOLS`** | `read_file`, `list_files`, `search_files`, `search_text`, `view_image`, `read_document`, `media_search`, `list_cron_jobs`, `get_crons`, all 5 `task_*` tools, all 5 working-memory tools (`update_plan`, `mark_milestone`, `save_note`, `search_history`, `read_history`), `load_skill` | Classified `"safe"` — executes without approval prompts. |
-| **`APPROVAL_REQUIRED_TOOLS`** | `write_file`, `write_file_chunked`, `edit_file`, `web_search`, `image_search`, `url_fetch`, `convert_document`, `add_cron_job`, `remove_cron_job` | Classified `"approval"` — prompts for approval unless pre-approved or session-cached (`web_*` / `url_fetch` share the `network_egress` group). |
-| **`DANGEROUS_TOOLS`** | `delete_file`, `bash`, `git_command` | Classified `"critical"` — always requires approval unless in `allow_tools` / `auto_approve_all`; never session-cached. |
-| **`ALWAYS_ON_TOOLS`** | `task_create`, `task_get`, `task_update`, `task_list`, `task_next`, `enter_plan_mode`, `submit_plan`, `exit_plan_mode`, `update_plan_progress`, `view_plan`, `load_skill` | Structural tools loaded when `include_always_on=True` in `load_structural_tools()`. |
+| **`SAFE_TOOLS`** | `read_file`, `list_files`, `search_files`, `search_text`, `view_image`, `datetime`, all 5 working-memory tools (`update_plan`, `mark_milestone`, `save_note`, `search_history`, `read_history`), `load_skill` (**12**) | Classified `"safe"` — executes without approval prompts. |
+| **`APPROVAL_REQUIRED_TOOLS`** | `write_file`, `edit_file`, `web_search`, `url_fetch` (**4**) | Classified `"approval"` — prompts for approval unless pre-approved or session-cached (`web_search` / `url_fetch` share the `network_egress` group). |
+| **`DANGEROUS_TOOLS`** | `delete_file`, `bash` (**2**) | Classified `"critical"` — always requires approval unless in `allow_tools` / `auto_approve_all`; never session-cached. |
+| **`ALWAYS_ON_TOOLS`** | `load_skill` (**1**) | Loaded only when `include_always_on=True` is explicitly passed in `load_structural_tools()`. |
 
 ## Streaming / Sync vs. Async
 
 - **`ToolRegistry.execute_tool(tool_name, tool_args)` is synchronous**: it normalizes `None` or JSON-string arguments, validates them through `tool.args_schema(**tool_args)`, calls `tool.run(**validated_args)`, and wraps exceptions with `classify_tool_error()`.
 - **Inside an async `Agent` turn**: `ToolExecutor` runs synchronous built-in tools on a dedicated daemon thread (`logicore-tool-<name>`) so streaming and concurrent `ParallelBatcher` tasks are never blocked.
-- **Standalone helpers**: `execute_tool()`, `execute_tool_lightweight()`, and `execute_tool_smart()` use thread-safe lazy global registries (`registry`, `lightweight_registry`, `smart_registry`, `copilot_registry`).
+- **Standalone helpers**: `execute_tool()` and `execute_tool_smart()` use thread-safe lazy global registries (`registry`, `smart_registry`, `copilot_registry`).
 
 ## Capabilities
 
@@ -97,7 +91,7 @@ Pass category names directly to `agent.configure_tools(tools=["filesystem", "git
 | **Category Expansion (`resolve_tools`)** | Supported | Mix category names (`"filesystem"`) and individual tool names (`"git_command"`). |
 | **Disabled Tool Filtering** | Supported | Filter by tool name, `builtin:<name>`, `mcp_server:<server>`, or `mcp:<server>:<name>`. |
 | **Progressive Schema Budgeting (`ToolBudgetConfig`)** | Supported | Defers non-core tools (`is_deferrable_tool_name()`) while guaranteeing `CORE_TOOL_NAMES` are never deferred. |
-| **Background Process Management** | Supported | `bash(background=True)` + `list_processes`, `get_process_output`, `tail_process_output`, `watch_process`, `kill_process`. |
+| **Background Process Management** | Supported | `bash(background=True)` + `list_processes`, `get_process_output`, `watch_process`, `kill_process`. |
 | **Deferring Core Built-In Tools via `ToolBudgetConfig`** | Unsupported (by design) | Hard narrow-waist invariant: tools in `CORE_TOOL_NAMES` are never deferred. |
 | **Separate Standalone Python Execution Tool** | Unsupported (consolidated) | Inline Python execution is handled automatically by `bash` (`_BashEngine._run_python_code`). |
 

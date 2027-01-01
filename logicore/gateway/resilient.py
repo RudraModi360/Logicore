@@ -24,21 +24,23 @@ def get_gateway_for_provider(provider) -> ProviderGateway:
 
     provider_name = getattr(provider, "provider_name", "unknown").lower()
 
+    from logicore.providers.factory import (
+        _COMPATIBLE_DEFAULT_ENDPOINTS,
+        _OPENAI_COMPATIBLE_ALIASES,
+    )
+
     GATEWAY_MAP = {
         "openai": OpenAIGateway,
         "groq": OpenAIGateway,
         "custom": OpenAIGateway,
-        "openai-compatible": OpenAIGateway,
-        "openai_compatible": OpenAIGateway,
-        "nvidia": OpenAIGateway,
-        "nim": OpenAIGateway,
-        "llama-cpp": OpenAIGateway,
-        "vllm": OpenAIGateway,
-        "lm-studio": OpenAIGateway,
         "gemini": GeminiGateway,
         "azure": AzureGateway,
         "ollama": OllamaGateway,
     }
+    for _alias in _OPENAI_COMPATIBLE_ALIASES:
+        GATEWAY_MAP[_alias] = OpenAIGateway
+    for _alias in _COMPATIBLE_DEFAULT_ENDPOINTS:
+        GATEWAY_MAP[_alias] = OpenAIGateway
 
     gateway_class = GATEWAY_MAP.get(provider_name)
     if gateway_class is None:

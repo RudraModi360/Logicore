@@ -35,7 +35,12 @@ async def run(provider: str, model: Optional[str], data_dir: Optional[Path]) -> 
         db=SqliteBackend(root / "sessions.sqlite3"),
         media=LocalMediaBackend(root / "media"),
     )
-    memory = PersistentMemory(root=root / "memory")
+    memory = PersistentMemory(
+        scope="custom",
+        custom_dir=str(root / "memory"),
+        worker_provider="ollama",
+        worker_model="nemotron-3.5-bolt:e4b",
+    )
 
     agent = create_configured_agent(provider=provider, model=model)
     agent.attach_storage(storage)

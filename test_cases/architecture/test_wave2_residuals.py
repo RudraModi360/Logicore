@@ -15,7 +15,6 @@ from logicore.providers import utils as media
 from logicore.runtime.context.experiment_adapter import ExperimentContextAdapter
 from logicore.runtime.context.compat import ContextEngineAdapter
 from logicore.agent.turn_retry_state import TurnRetryState
-from logicore.tasks.tools import TaskCreateTool, TaskListTool, TaskToolContext
 from logicore.telemetry import pricing
 from logicore.tools.base import ToolContext, child_process_env, reset_tool_context, set_tool_context
 from logicore.tools.execution import _BashEngine
@@ -137,8 +136,7 @@ def test_session_managers_logs_and_guards_are_isolated(tmp_path, monkeypatch):
         .configure_permissions(workspace_root=str(tmp_path))
         .configure_tools(tools=[])
     )
-    agent._task_base_dir = str(tmp_path / "tasks")
-    agent._ensure_task_manager("default")
+    agent.execution_log = []
     arrived = 0
     both = asyncio.Event()
 
@@ -147,14 +145,10 @@ def test_session_managers_logs_and_guards_are_isolated(tmp_path, monkeypatch):
             nonlocal arrived
             agent.get_session(session_id)
             agent.execution_log.append(session_id)
-            tool = TaskCreateTool(context=agent._task_tool_contexts["default"])
-            assert (await asyncio.to_thread(tool.run, subject=session_id)).ok
             arrived += 1
             if arrived == 2:
                 both.set()
             await both.wait()
-            result = TaskListTool(context=agent._task_tool_contexts["default"]).run()
-            assert [task["subject"] for task in result["content"]["tasks"]] == [session_id]
             return session_id
 
     agent._chat_orchestrator = Runner()
@@ -165,11 +159,9 @@ def test_session_managers_logs_and_guards_are_isolated(tmp_path, monkeypatch):
     async def run():
         assert await asyncio.gather(agent.chat("a", session_id="one"), agent.chat("b", session_id="two")) == ["one", "two"]
     asyncio.run(run())
-    assert agent.get_task_manager("one") is not agent.get_task_manager("two")
     assert agent.get_execution_summary("one")[-1] == "one"
     assert agent.get_execution_summary("two")[-1] == "two"
     assert agent.delete_session("one")
-    assert "one" not in agent._task_managers and "two" in agent._task_managers
 
 
 def test_real_orchestrators_have_independent_mutable_state(tmp_path):
@@ -247,8 +239,7 @@ def test_persistence_and_pricing_run_off_loop(tmp_path, monkeypatch):
         .configure_permissions(workspace_root=str(tmp_path))
         .configure_tools(tools=[])
     )
-    agent._task_base_dir = str(tmp_path / "tasks")
-    agent._ensure_task_manager("default")
+    assert agent.execution_log == []
     agent.telemetry_enabled = True
     main_thread = threading.get_ident()
     recorded = []
@@ -337,8 +328,7 @@ def test_cancelled_persistence_holds_session_lock(tmp_path):
         .configure_permissions(workspace_root=str(tmp_path))
         .configure_tools(tools=[])
     )
-    agent._task_base_dir = str(tmp_path / "tasks")
-    agent._ensure_task_manager("default")
+    assert agent.execution_log == []
     started, release = threading.Event(), threading.Event()
     agent._persist_session = lambda *args: (started.set(), release.wait(2))
     async def run():
@@ -485,14 +475,12 @@ def test_sync_hook_and_enricher_offload_and_preserve_context(tmp_path):
     assert seen["hook_ctxvar"] == "propagated"
 
 
-def test_task_store_context_summary_and_cleanup_offloop(tmp_path):
+def test_execution_summary_and_cleanup_offloop(tmp_path):
     agent = (
         Agent(provider=DummyProvider(), model="dummy-model")
         .configure_permissions(workspace_root=str(tmp_path))
         .configure_tools(tools=[])
     )
-    agent._task_base_dir = str(tmp_path / "tasks")
-    agent._ensure_task_manager("default")
     main_thread = threading.get_ident()
     close_threads = []
 
@@ -506,19 +494,9 @@ def test_task_store_context_summary_and_cleanup_offloop(tmp_path):
 
     async def run():
         async with agent._session_scope("alpha"):
-            alpha_store = agent._task_store
-            alpha_ctx = agent._task_tool_context
             agent.execution_log = ["Tool read_file SUCCEEDED on `a.py`"]
-            # Assigning inside session scope must not clobber _default_task_manager
-            custom_mgr = agent._task_manager
-            agent._task_manager = custom_mgr
-            assert agent._task_managers["alpha"] is custom_mgr
         async with agent._session_scope("beta"):
-            beta_store = agent._task_store
-            beta_ctx = agent._task_tool_context
             agent.execution_log = ["Tool write_file SUCCEEDED on `b.py`"]
-        assert alpha_store is not beta_store
-        assert alpha_ctx is not beta_ctx
         assert "a.py" in agent.print_execution_summary("alpha")
         assert "b.py" in agent.print_execution_summary("beta")
         assert agent.get_execution_summary_dict("alpha") == {"log": ["Tool read_file SUCCEEDED on `a.py`"]}

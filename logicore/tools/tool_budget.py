@@ -42,30 +42,19 @@ CHARS_PER_TOKEN = 4.0
 # Built-in tools that are part of the agent's "narrow waist" — always loaded.
 # This is the Logicore analogue of hermes-agent's ``_HERMES_CORE_TOOLS``.
 CORE_TOOL_NAMES: frozenset[str] = frozenset({
-    # Task management (bookkeeping, always safe + needed)
-    "task_create", "task_get", "task_update", "task_list", "task_next",
     # Filesystem (core reads/writes)
     "read_file", "write_file", "edit_file", "delete_file",
     "list_files", "search_files", "search_text",
-    # Execution (`bash` is listed under SmartAgent internals below)
-    # Process management
-    "list_processes", "kill_process", "get_process_info",
-    "get_process_output", "tail_process_output", "watch_process",
-    # Web
-    "web_search", "url_fetch", "image_search",
-    # Git
-    "git_command",
-    # SmartAgent internals
-    "bash", "datetime", "notes", "think",
-    # Document
-    "read_document", "convert_document",
-    # Media
-    "media_search",
-    # Cron
-    "add_cron_job", "list_cron_jobs", "remove_cron_job", "get_crons",
-    # Plan
-    "enter_plan_mode", "submit_plan", "exit_plan_mode",
-    "update_plan_progress", "view_plan",
+    # Execution
+    "bash",
+    # Web & Vision
+    "web_search", "url_fetch", "view_image",
+    # DateTime
+    "datetime",
+    # Unified Compaction-Proof Planning & Working Memory
+    "update_plan", "mark_milestone", "save_note", "search_history", "read_history",
+    # Skills
+    "load_skill",
 })
 
 

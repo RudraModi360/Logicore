@@ -90,7 +90,7 @@ def load_workspace_skills(agent: Any) -> None:
 
 
 def load_default_skills_for_preset(agent: Any, preset: str) -> None:
-    if preset in {"minimal", "lightweight"}:
+    if preset in {"minimal", "chatbot"}:
         return
     load_default_skills(agent)
 

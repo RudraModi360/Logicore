@@ -1,4 +1,4 @@
-"""P4 Intermediate tests: write_file_chunked, url_fetch spill-and-page, memory tools, and parallel independence guarantees."""
+"""P4 Intermediate tests: write_file (chunked mode), url_fetch spill-and-page, memory tools, and parallel independence guarantees."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from logicore.runtime.context.experiment.config import Config as ExpConfig
 from logicore.runtime.context.experiment.state.working_state import WorkingState
 from logicore.runtime.context.experiment.storage.session_store import SessionStore
 from logicore.tools.base import ToolContext, reset_tool_context, set_tool_context
-from logicore.tools.filesystem import WriteFileChunkedTool, set_workspace_root
+from logicore.tools.filesystem import WriteFileTool, set_workspace_root
 from logicore.tools.memory import (
     MarkMilestoneTool,
     ReadHistoryTool,
@@ -65,7 +65,7 @@ class TestWriteFileChunked:
 
         try:
             target = str(tmp_path / "mod.py")
-            tool = WriteFileChunkedTool(llm_factory=lambda: (_FakeChunkLLM(handler), False))
+            tool = WriteFileTool(llm_factory=lambda: (_FakeChunkLLM(handler), False))
             res = tool.run(
                 file_path=target,
                 contract="Define alpha() and beta().",
@@ -91,7 +91,7 @@ class TestWriteFileChunked:
         try:
             # Syntax warning for broken Python
             bad_py = str(tmp_path / "bad.py")
-            tool_bad = WriteFileChunkedTool(
+            tool_bad = WriteFileTool(
                 llm_factory=lambda: (_FakeChunkLLM(lambda _m: ("def broken(\n", "stop")), False)
             )
             res_warn = tool_bad.run(file_path=bad_py, sections=[{"title": "One", "instructions": "write"}])
@@ -106,7 +106,7 @@ class TestWriteFileChunked:
                     raise RuntimeError("boom")
                 return "NEW = True\n", "stop"
 
-            tool_fail = WriteFileChunkedTool(llm_factory=lambda: (_FakeChunkLLM(flaky), False))
+            tool_fail = WriteFileTool(llm_factory=lambda: (_FakeChunkLLM(flaky), False))
             res_fail = tool_fail.run(
                 file_path=str(existing),
                 sections=[
@@ -119,7 +119,7 @@ class TestWriteFileChunked:
             assert existing.read_text(encoding="utf-8") == "ORIGINAL = True\n"
 
             # Negative: missing llm_factory fails cleanly
-            res_nofac = WriteFileChunkedTool().run(
+            res_nofac = WriteFileTool().run(
                 file_path=str(tmp_path / "x.py"),
                 sections=[{"title": "A", "instructions": "a"}],
             )

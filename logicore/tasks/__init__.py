@@ -35,11 +35,6 @@ from logicore.tasks.store import TaskStore, TaskLock, NoOpLock, ThreadLock, File
 from logicore.tasks.manager import TaskManager
 from logicore.tasks.activity import ActivityTracker, ToolActivity, ActivitySummary
 from logicore.tasks.session_progress import SessionProgressWriter
-from logicore.tasks.tools import (
-    TaskCreateTool, TaskGetTool, TaskUpdateTool, TaskListTool, TaskNextTool,
-    TaskToolContext, get_task_tools, get_task_tools_with_context, get_task_tool_schemas,
-    set_task_manager, get_task_manager, set_agent_id, get_agent_id,
-)
 
 __all__ = [
     # Models
@@ -63,19 +58,4 @@ __all__ = [
     
     # Session Progress
     "SessionProgressWriter",
-    
-    # Tools
-    "TaskCreateTool",
-    "TaskGetTool",
-    "TaskUpdateTool",
-    "TaskListTool",
-    "TaskNextTool",
-    "TaskToolContext",
-    "get_task_tools",
-    "get_task_tools_with_context",
-    "get_task_tool_schemas",
-    "set_task_manager",
-    "get_task_manager",
-    "set_agent_id",
-    "get_agent_id",
 ]

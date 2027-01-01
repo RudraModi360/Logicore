@@ -14,7 +14,7 @@ import re
 import tempfile
 from typing import Any, List, Optional, Tuple
 
-from logicore.runtime.context.experiment.utilities.files import path_key
+from logicore.utils.files import path_key
 
 # Read-only command verbs across POSIX, PowerShell (incl. standard aliases), and cmd.
 _INSPECT_SHELL_RE = re.compile(

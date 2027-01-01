@@ -10,7 +10,6 @@ Components:
 - ContextEngineAdapter / ExperimentContextAdapter: Three-plane context management & compaction
 - HookSystem: Lifecycle hooks for model calls and tool execution
 - Reasoning: Configurable reasoning levels and thinking budgets
-- Planner: Plan-before-execute workflow with approval gates
 """
 
 from logicore.runtime.config import (
@@ -25,20 +24,13 @@ from logicore.runtime.config import (
 from logicore.runtime.model_profile import ModelProfile, ModelTier
 from logicore.runtime.context import ContextEngineAdapter, ExperimentContextAdapter
 
-# New modules for complex reasoning and planning
+# New modules for complex reasoning
 from logicore.runtime.reasoning import (
     ReasoningLevel,
     ReasoningConfig,
     ReasoningController,
     REASONING_PRESETS,
     get_reasoning_system_prompt_addon,
-)
-from logicore.runtime.planner import (
-    PlanService,
-    Plan,
-    PlanStep,
-    PlanStatus,
-    StepStatus,
 )
 
 # Hooks system for execution lifecycle customization
@@ -99,10 +91,4 @@ __all__ = [
     "HookRegistration",
     "get_default_hook_system",
     "set_default_hook_system",
-    # Planner
-    "PlanService",
-    "Plan",
-    "PlanStep",
-    "PlanStatus",
-    "StepStatus",
 ]

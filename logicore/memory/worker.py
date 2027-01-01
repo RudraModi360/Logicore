@@ -308,7 +308,12 @@ class MemoryDaemonWorker:
             try:
                 from logicore.providers.factory import create_provider
 
-                self._provider = create_provider(raw, model=self.config.worker_model)
+                self._provider = create_provider(
+                    raw,
+                    model=self.config.worker_model,
+                    api_key=self.config.worker_api_key,
+                    endpoint=self.config.worker_endpoint,
+                )
             except Exception as exc:
                 logger.warning("[memory-worker] provider %r unavailable: %s", raw, exc)
                 self._provider = None

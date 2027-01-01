@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 
 from pydantic import BaseModel, Field
 
-from logicore.runtime.context.experiment.utilities.files import file_version, path_key
+from logicore.utils.files import file_version, path_key
 from logicore.utilities.images import is_image_path, make_descriptor, process_image_bytes
 
 from .base import BaseTool, ToolResult, get_tool_context

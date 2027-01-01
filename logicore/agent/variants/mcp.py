@@ -85,7 +85,7 @@ class MCPAgent(Agent):
         mcp_config_path: Optional[str] = None,
         mcp_config: Optional[Dict[str, Any]] = None,
         deferred_tools: bool = False,
-        tool_threshold: int = 15,
+        tool_threshold: int = 30,
     ):
         """Initialize MCPAgent with minimal core args + MCP-specific config.
 
@@ -102,7 +102,7 @@ class MCPAgent(Agent):
             model_config=model_config,
         )
         self.configure_prompt(role="mcp", system_prompt=system_prompt)
-        self.configure_tools(tools=None, skills=[])
+        self.configure_tools(tool_preset="mcp")
         
         # MCP-specific configuration
         self.session_timeout = session_timeout
@@ -120,7 +120,10 @@ class MCPAgent(Agent):
         self._tool_registry: Dict[str, Dict[str, Any]] = {}  # name -> full schema
         self._loaded_tools: Set[str] = set()  # Tools currently loaded for use
         self._auto_deferred = False  # Tracks if deferred mode was auto-enabled
-        self._defer_mcp_only = False  # Tracks if only MCP tools are deferred (built-in tools remain loaded)
+        self._defer_mcp_only = True  # Keep built-in/core tools loaded; only defer MCP/external tools
+        self._mcp_tool_servers: Dict[str, str] = {}  # tool_name -> server_name
+        self._mcp_hints_section: str = ""  # Compact deferred MCP index injected into system prompt
+        self._tools_dirty: bool = False  # Signals ChatOrchestrator to refresh tools[] after discovery
         self._default_tools_count = len(self.internal_tools)  # Track default tools
         
         # NOTE: Don't register default tools in deferred registry here.
@@ -133,17 +136,84 @@ class MCPAgent(Agent):
     
     def _register_all_tools_in_registry(self):
         """
-        Register all tools (both default internal tools and any loaded MCP tools)
-        in the tool registry for deferred mode. Called when total tools >= threshold.
+        Register deferrable tools in the tool registry for deferred mode.
+
+        Built-in/core tools are always kept loaded when ``_defer_mcp_only`` is
+        True, so they are skipped here.
         """
-        # Register default tools
+        if self._defer_mcp_only:
+            return
         for tool in self.internal_tools:
             name = tool.get("function", {}).get("name")
             if name and name not in self._tool_registry:
                 self._tool_registry[name] = tool
-        
+
         if self.debug:
             logger.info(f"[MCPAgent] [+] Registered {len(self._tool_registry)} tools in deferred registry")
+
+    def _build_mcp_hints_section(self) -> str:
+        """Build a compact system-prompt index of deferred MCP tools grouped by server.
+
+        Lists server names, tool counts, and a small preview of tool names so
+        the model knows what capabilities exist without bloating the prompt with
+        full JSON schemas.
+        """
+        if not (self.deferred_tools or self._auto_deferred) or not self._tool_registry:
+            return ""
+
+        builtin_names = {
+            t.get("function", {}).get("name")
+            for t in self.internal_tools
+            if t.get("function", {}).get("name")
+        }
+
+        grouped: Dict[str, List[str]] = {}
+        for name in self._tool_registry:
+            if self._defer_mcp_only and name in builtin_names:
+                continue
+            server = self._mcp_tool_servers.get(name, "mcp")
+            grouped.setdefault(server, []).append(name)
+
+        if not grouped:
+            return ""
+
+        total = sum(len(names) for names in grouped.values())
+        lines = [
+            "## Deferred MCP Tools Index",
+            (
+                f"Built-in tools are always loaded. {total} MCP tool(s) are deferred in memory — "
+                "use these hints to call `tool_search_regex(pattern)` and load only the exact tools you need "
+                "(full JSON schemas are injected natively for the next turn):"
+            ),
+        ]
+        max_preview = 8
+        for server, names in sorted(grouped.items()):
+            preview = ", ".join(f"`{n}`" for n in names[:max_preview])
+            remaining = len(names) - max_preview
+            suffix = f", ... (+{remaining} more)" if remaining > 0 else ""
+            lines.append(f"- **{server}** ({len(names)} tools): {preview}{suffix}")
+
+        return "\n".join(lines)
+
+    def _refresh_mcp_hints(self) -> None:
+        """Recompute the deferred MCP hints block and sync the system prompt."""
+        self._mcp_hints_section = self._build_mcp_hints_section()
+        self._rebuild_system_prompt_with_tools()
+
+    def _rebuild_system_prompt_with_tools(self):
+        """Rebuild system prompt and append the compact deferred MCP tools index."""
+        super()._rebuild_system_prompt_with_tools()
+        hints = getattr(self, "_mcp_hints_section", "")
+        if not hints:
+            return
+        marker = "## Deferred MCP Tools Index"
+        base = self.default_system_message
+        if marker in base:
+            base = base.split(marker, 1)[0].rstrip()
+        self.default_system_message = base.rstrip() + "\n\n" + hints
+        for session in self.sessions.values():
+            if session.messages and session.messages[0].get("role") == "system":
+                session.messages[0]["content"] = self.default_system_message
     
     def _search_tools(self, pattern: str, limit: int = 10) -> List[Dict[str, Any]]:
         """
@@ -211,6 +281,8 @@ class MCPAgent(Agent):
         for match in matches:
             if not match.get("loaded"):
                 newly_loaded.append(match["name"])
+        if newly_loaded:
+            self._tools_dirty = True
         
         return {
             "status": "success",
@@ -225,7 +297,7 @@ class MCPAgent(Agent):
         """
         Get tools for the current mode.
         
-        Rule: If total tools >= threshold (default 15), enable deferred (dynamic) loading.
+        Rule: If total tools >= threshold (default 30), enable deferred (dynamic) loading.
               If total tools < threshold, load all tools normally (no dynamic selection).
         
         In deferred mode: Returns only tool_search_regex + any currently loaded tools
@@ -233,11 +305,12 @@ class MCPAgent(Agent):
         """
         # Check if we need to activate deferred mode based on total tool count
         if self.deferred_tools and not self._auto_deferred:
-            # User explicitly requested deferred mode
-            # Register all tools in the registry for deferred access
+            # User explicitly requested deferred mode: keep built-in tools loaded,
+            # only defer MCP/external tools in _tool_registry.
+            self._defer_mcp_only = True
             self._register_all_tools_in_registry()
             if self.debug:
-                logger.debug(f"[MCPAgent] [*] Deferred mode explicitly enabled - registered {len(self._tool_registry)} tools")
+                logger.debug(f"[MCPAgent] [*] Deferred mode explicitly enabled (MCP-only) - {len(self._tool_registry)} deferred tools")
         
         if not self.deferred_tools and not self._auto_deferred:
             # Normal mode: Get all tools from parent
@@ -247,14 +320,20 @@ class MCPAgent(Agent):
             if len(all_tools) >= self.tool_threshold:
                 if self.debug:
                     logger.warning(f"[MCPAgent] [!] Tool count ({len(all_tools)}) >= threshold ({self.tool_threshold})")
-                logger.debug(f"[MCPAgent] [*] Auto-enabling deferred tool mode for dynamic tool selection...")
+                logger.debug(f"[MCPAgent] [*] Auto-enabling MCP-only deferred tool mode...")
                 
-                # Switch to deferred mode
+                # Switch to MCP-only deferred mode (built-in tools remain loaded)
                 self.deferred_tools = True
                 self._auto_deferred = True
+                self._defer_mcp_only = True
                 
-                # Register all tools in the registry
-                self._register_all_tools_in_registry()
+                # Register any non-built-in tools not already in the registry
+                builtin_names = {t.get("function", {}).get("name") for t in self.internal_tools}
+                for tool in all_tools:
+                    name = tool.get("function", {}).get("name")
+                    if name and name not in builtin_names and name not in self._tool_registry:
+                        self._tool_registry[name] = tool
+                self._refresh_mcp_hints()
                 
                 # Recurse to get deferred tools
                 return await self.get_all_tools()
@@ -267,13 +346,14 @@ class MCPAgent(Agent):
         
         # Deferred mode is active
         if self._defer_mcp_only:
-            # MCP-only deferral: Return built-in tools + search tool for MCP tools
+            # MCP-only deferral: Return built-in tools + search tool + loaded MCP tools
             tools = list(self.internal_tools)  # All built-in tools remain loaded
+            builtin_names = {t.get("function", {}).get("name") for t in self.internal_tools}
             tools.append(TOOL_SEARCH_SCHEMA)  # Add search tool for MCP tools
             
-            # Also include any explicitly loaded MCP tools
+            # Also include any explicitly loaded MCP tools (skip duplicates of built-ins)
             for tool_name in self._loaded_tools:
-                if tool_name in self._tool_registry:
+                if tool_name in self._tool_registry and tool_name not in builtin_names:
                     tools.append(self._tool_registry[tool_name])
             
             if self.debug:
@@ -281,7 +361,7 @@ class MCPAgent(Agent):
             
             return tools
         else:
-            # Full deferral: Return search tool + loaded tools only
+            # Legacy full deferral fallback
             tools = [TOOL_SEARCH_SCHEMA]
             
             for tool_name in self._loaded_tools:
@@ -297,7 +377,7 @@ class MCPAgent(Agent):
         Call this method explicitly after creating the agent if you provided mcp_config_path or mcp_config.
         This must be called from within an async context (e.g., inside an async function).
         
-        Rule: Deferred mode activates when total tools (default + MCP) >= threshold (default 15).
+        Rule: Deferred mode activates when total tools (default + MCP) >= threshold (default 30).
         
         Example:
             agent = MCPAgent(..., mcp_config_path="mcp.json")
@@ -323,44 +403,45 @@ class MCPAgent(Agent):
             total_mcp_tools = 0
             for manager in self.tool_executor.mcp_managers:
                 mcp_tools = await manager.get_tools()
+                server_map = getattr(manager, "server_tools_map", {}) or {}
                 total_mcp_tools += len(mcp_tools)
                 for tool in mcp_tools:
                     name = tool.get("function", {}).get("name")
                     if name:
                         self._tool_registry[name] = tool
+                        self._mcp_tool_servers[name] = server_map.get(name, "mcp")
                 if self.debug:
                     logger.debug(f"[MCPAgent] [+] Registered {len(mcp_tools)} MCP tools in registry")
             
             # Calculate total tools including default tools
             total_tools = self._default_tools_count + total_mcp_tools
             
-            # Determine deferred mode based on two conditions:
-            # 1. MCP tools > 20 → defer MCP tools only (keep built-in tools loaded)
-            # 2. Total tools > 45 → defer ALL tools (including built-in)
+            # Auto-defer MCP tools only when threshold is reached (built-in tools stay loaded)
             if not self.deferred_tools and not self._auto_deferred:
-                if total_mcp_tools > 20:
-                    # Condition 1: MCP tools > 20 → defer MCP tools only
+                if total_tools >= self.tool_threshold or total_mcp_tools > 20:
                     if self.debug:
-                        logger.warning(f"[MCPAgent] [!] MCP tools ({total_mcp_tools}) > 20 - enabling deferred mode for MCP tools only")
-                        logger.debug(f"[MCPAgent] [*] Built-in tools ({self._default_tools_count}) will remain loaded, MCP tools will use regex search")
+                        logger.warning(
+                            f"[MCPAgent] [!] Total tools ({total_tools}) >= threshold ({self.tool_threshold}) "
+                            f"or MCP tools ({total_mcp_tools}) > 20 - enabling MCP-only deferred mode"
+                        )
+                        logger.debug(
+                            f"[MCPAgent] [*] Built-in tools ({self._default_tools_count}) remain loaded; "
+                            f"MCP tools will use hints + tool_search_regex"
+                        )
                     self.deferred_tools = True
                     self._auto_deferred = True
-                    self._defer_mcp_only = True  # Flag to indicate MCP-only deferral
-                elif total_tools > 45:
-                    # Condition 2: Total tools > 45 → defer ALL tools
-                    if self.debug:
-                        logger.warning(f"[MCPAgent] [!] Total tools ({total_tools}) > 45 - enabling deferred mode for all tools")
-                        logger.debug(f"[MCPAgent] [*] Auto-enabling deferred tool mode for dynamic tool selection...")
-                    self.deferred_tools = True
-                    self._auto_deferred = True
-                    self._defer_mcp_only = False
-                    # Register all tools in the registry
-                    self._register_all_tools_in_registry()
+                    self._defer_mcp_only = True
                 elif self.debug:
                     logger.info(f"[MCPAgent] [OK] Total tools ({total_tools} = {self._default_tools_count} default + {total_mcp_tools} MCP) - all tools will be loaded normally")
-            elif self.debug and self.deferred_tools and not self._auto_deferred:
-                # User explicitly requested deferred mode
-                logger.info(f"[MCPAgent] [OK] Deferred mode explicitly enabled - {total_tools} total tools ({self._default_tools_count} default + {total_mcp_tools} MCP)")
+            elif self.deferred_tools and not self._auto_deferred:
+                # User explicitly requested deferred mode: still keep built-in tools loaded
+                self._defer_mcp_only = True
+                if self.debug:
+                    logger.info(f"[MCPAgent] [OK] Deferred mode explicitly enabled (MCP-only) - {total_tools} total tools ({self._default_tools_count} default + {total_mcp_tools} MCP)")
+            
+            # Inject compact MCP tool hints into the system prompt when deferred mode is active
+            if self.deferred_tools or self._auto_deferred:
+                self._refresh_mcp_hints()
             
             self._mcp_initialized = True
             if self.debug:
@@ -434,6 +515,8 @@ class MCPAgent(Agent):
             self._tool_registry[name] = schema
             if preload:
                 self._loaded_tools.add(name)
+            if self.deferred_tools or self._auto_deferred:
+                self._refresh_mcp_hints()
             if self.debug:
                 state = "loaded" if preload else "deferred"
                 logger.debug(f"[MCPAgent] [+] Registered tool '{name}' ({state})")

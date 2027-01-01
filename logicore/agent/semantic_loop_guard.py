@@ -33,12 +33,12 @@ from logicore.agent.shell_classifier import (
     normalize_bash_output,
     single_file_candidate,
 )
-from logicore.runtime.context.experiment.utilities.files import (
+from logicore.utils.files import (
     file_version,
     merge_ranges,
     path_key,
 )
-from logicore.runtime.context.experiment.utilities.text import clip, short_args
+from logicore.utils.text import clip, short_args
 
 # Read-only tools across Logicore and context_agent.
 READ_ONLY_TOOLS = frozenset({
@@ -50,46 +50,23 @@ READ_ONLY_TOOLS = frozenset({
     "web_search",
     "url_fetch",
     "fetch_url",
-    "image_search",
     "datetime",
-    "read_document",
-    "media_search",
-    "list_processes",
-    "get_process_info",
-    "get_process_output",
-    "tail_process_output",
-    "view_plan",
-    "task_get",
-    "task_list",
-    "task_next",
-    "list_cron_jobs",
-    "get_crons",
     "search_history",
     "read_history",
 })
 
-WORKSPACE_WRITE_TOOLS = frozenset({"write_file", "write_file_chunked", "edit_file"})
+WORKSPACE_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 BOOKKEEPING_TOOLS = frozenset({
     "update_plan",
     "mark_milestone",
     "save_note",
     "search_history",
     "read_history",
-    "notes",
-    "view_plan",
-    "update_plan_progress",
-    "task_update",
-    "task_list",
-    "task_get",
-    "task_next",
 })
 STATE_BOOKKEEPING_TOOLS = frozenset({
     "update_plan",
     "mark_milestone",
     "save_note",
-    "notes",
-    "update_plan_progress",
-    "task_update",
 })
 SCREENSHOT_TOOLS = frozenset({"take_screenshot"})
 UI_MUTATION_TOOLS = frozenset({"computer"})
@@ -174,7 +151,7 @@ def loop_key(name: str, args: Any) -> str:
         cleaned.pop("context_lines", None)
         cleaned.pop("max_results", None)
     # Canonicalize path-like fields across Logicore & context_agent spellings.
-    if canon_name in ("read_file", "write_file", "write_file_chunked", "edit_file", "delete_file"):
+    if canon_name in ("read_file", "write_file", "edit_file", "delete_file"):
         farg = _get_file_arg(cleaned)
         if farg:
             cleaned.pop("path", None)
@@ -205,7 +182,7 @@ def coarse_target(name: str, args: Any, cmd: str = "", base_dir: Optional[str] =
             cspace = str(args.get("coord_space") or "pixels").strip().lower()
             return f"{base_img}:{args.get('x', 0)},{args.get('y', 0)},{args.get('w', 0)},{args.get('h', 0)},{cspace}"
         return base_img
-    if name in ("read_file", "write_file", "write_file_chunked", "edit_file", "delete_file"):
+    if name in ("read_file", "write_file", "edit_file", "delete_file"):
         farg = _get_file_arg(args)
         if farg:
             return "file:" + canonical_path(farg, base_dir=base_dir)
@@ -764,7 +741,7 @@ class SemanticLoopGuard:
                         versions_before.setdefault(rec.path, file_version(rec.path))
                         content_before.setdefault(rec.path, file_content_version(rec.path))
         farg = _get_file_arg(args)
-        if farg and name in ("read_file", "search_text", "write_file", "write_file_chunked", "edit_file"):
+        if farg and name in ("read_file", "search_text", "write_file", "edit_file"):
             resolved_p = self._resolve_tracked(farg)
             versions_before[farg] = file_version(resolved_p)
             content_before[farg] = file_content_version(resolved_p)
@@ -1058,7 +1035,7 @@ class SemanticLoopGuard:
                     resolved_w = self._resolve_tracked(farg_w)
                     ver_w, tot_w = file_lines_version(resolved_w)
                     if ver_w and tot_w:
-                        if name in ("write_file", "write_file_chunked"):
+                        if name == "write_file":
                             self._register_turn_ranges(tracker, self._turn_range_key(farg_w), [[1, tot_w]])
                         else:
                             span = meta.get("edit_span")

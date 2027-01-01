@@ -163,25 +163,22 @@ def get_tool_guidance_section(enabled_tools: List[str]) -> str:
     """
     guidance_parts = ["## Tool-Specific Guidance\n"]
     
-    # Planning tools
-    planning_tools = ["enter_plan_mode", "submit_plan", "exit_plan_mode", "task_create"]
+    # Unified planning & working-memory tools
+    planning_tools = ["update_plan", "mark_milestone", "save_note", "search_history", "read_history"]
     if any(tool in enabled_tools for tool in planning_tools):
-        guidance_parts.append("### Planning & Task Management")
-        if "task_create" in enabled_tools:
-            guidance_parts.append("- Use `task_create` to break complex work into subtasks")
-            guidance_parts.append("- Always use `active_form` for live UI status")
-            guidance_parts.append("- Use `blocked_by` for dependencies between tasks")
-        if "task_list" in enabled_tools:
-            guidance_parts.append("- Use `task_list` to see all tasks and progress")
-        if "task_next" in enabled_tools:
-            guidance_parts.append("- Use `task_next` to get the next available task")
-        if "enter_plan_mode" in enabled_tools:
-            guidance_parts.append("- Use `enter_plan_mode` for complex tasks requiring user approval")
-            guidance_parts.append("- Follow the 5-phase workflow: explore → design → write plan → get approval → execute")
+        guidance_parts.append("### Planning & Working Memory")
+        if "update_plan" in enabled_tools:
+            guidance_parts.append("- Use `update_plan` to track multi-step plans across context compaction")
+        if "mark_milestone" in enabled_tools:
+            guidance_parts.append("- Use `mark_milestone` to mark milestones complete with verified evidence")
+        if "save_note" in enabled_tools:
+            guidance_parts.append("- Use `save_note` to preserve key facts and decisions in working state")
+        if "search_history" in enabled_tools:
+            guidance_parts.append("- Use `search_history` to recall archived notes or earlier turn outputs")
         guidance_parts.append("")
     
     # File tools
-    file_tools = ["read_file", "edit_file", "write_file", "write_file_chunked", "list_files", "search_files"]
+    file_tools = ["read_file", "edit_file", "write_file", "list_files", "search_files"]
     if any(tool in enabled_tools for tool in file_tools):
         guidance_parts.append("### File Operations")
         if "read_file" in enabled_tools:
@@ -189,9 +186,7 @@ def get_tool_guidance_section(enabled_tools: List[str]) -> str:
         if "edit_file" in enabled_tools:
             guidance_parts.append("- Use `edit_file` for targeted changes (preferred)")
         if "write_file" in enabled_tools:
-            guidance_parts.append("- Use `write_file` for creating files or full rewrites")
-        if "write_file_chunked" in enabled_tools:
-            guidance_parts.append("- Use `write_file_chunked` for large files (>~200 lines) to avoid output caps")
+            guidance_parts.append("- Use `write_file` for creating files or full rewrites (pass `sections` for chunked writes >~200 lines)")
         if "list_files" in enabled_tools:
             guidance_parts.append("- Use `list_files` to explore directory structure")
         if "search_files" in enabled_tools:
@@ -237,34 +232,12 @@ def get_session_guidance_section(session_state: Dict[str, Any]) -> str:
     """
     guidance_parts = []
     
-    # Plan mode guidance
-    if session_state.get("in_plan_mode"):
-        guidance_parts.append("### Plan Mode Active")
-        guidance_parts.append("- You are in plan mode - read-only except for the plan file")
-        guidance_parts.append("- Use read-only tools to explore and understand the codebase")
-        guidance_parts.append("- Write your plan to the plan file")
-        guidance_parts.append("- Use `ask_user_question` if you need clarification")
-        guidance_parts.append("- Use `exit_plan_mode` when your plan is ready for approval")
-        guidance_parts.append("")
-    
-    # Task progress guidance
-    pending_tasks = session_state.get("pending_tasks", 0)
-    completed_tasks = session_state.get("completed_tasks", 0)
-    if pending_tasks > 0 or completed_tasks > 0:
-        guidance_parts.append("### Task Progress")
-        guidance_parts.append(f"- Pending: {pending_tasks} tasks")
-        guidance_parts.append(f"- Completed: {completed_tasks} tasks")
-        if pending_tasks > 0:
-            guidance_parts.append("- Use `task_next` to get the next available task")
-        guidance_parts.append("")
-    
     # File change guidance
     files_changed = session_state.get("files_changed", 0)
     if files_changed > 3:
         guidance_parts.append("### Verification Reminder")
         guidance_parts.append(f"- You've made {files_changed} file changes")
         guidance_parts.append("- Consider verifying your work before proceeding")
-        guidance_parts.append("- Use `verify_plan_execution` to report verification status")
         guidance_parts.append("")
     
     return "\n".join(guidance_parts)

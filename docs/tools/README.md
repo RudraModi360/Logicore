@@ -2,7 +2,7 @@
 
 Logicore V3 provides a fail-closed, concurrency-aware tool runtime that unifies **built-in tool presets**, **custom Python functions and `BaseTool` classes**, **skill tools**, and **MCP tools** behind a single execution, approval, caching, and error-recovery pipeline.
 
-- **Built-In Presets & Categories (`ToolRegistry`)** — 7 curated `TOOL_PRESETS` (`lightweight`, `smart`, `copilot`, `chatbot`, `full`, `minimal`, `webdev`), 14 `TOOL_CATEGORIES`, lazy PEP-562 registries with zero import side effects, and `ToolBudgetConfig` progressive schema disclosure.
+- **Built-In Presets & Categories (`ToolRegistry`)** — 6 curated `TOOL_PRESETS` (`chatbot`, `minimal`, `smart`, `copilot`, `mcp`, `full`), 7 `TOOL_CATEGORIES`, lazy PEP-562 registries with zero import side effects, and `ToolBudgetConfig` progressive schema disclosure.
 - **Custom Tools (`BaseTool`, `@tool`, `ToolRegistrar`)** — Author typed tools with Pydantic `args_schema`, fail-closed safety hooks (`is_read_only`, `is_destructive`, `is_concurrency_safe`), request-scoped `ToolContext`, or auto-introspected plain Python functions.
 - **Permissions, Approvals & Parallelism (`PermissionSystem`, `ToolExecutor`, `ParallelBatcher`)** — 3-tier risk classification (`safe`, `approval`, `critical`), 4 `PermissionMode` levels (`default`, `auto`, `plan`, `bypassPermissions`), headless no-TTY auto-deny, session-scoped network-egress grouping, contiguous read-only parallel batching, and structured `ToolFailoverReason` recovery.
 
@@ -20,8 +20,8 @@ Logicore V3 provides a fail-closed, concurrency-aware tool runtime that unifies 
 
 ## Subsystem Specifications
 
-- **[Built-In Tools & Presets](./builtin-tools-and-presets.md)** — Complete catalog of all 7 `TOOL_PRESETS`, 14 `TOOL_CATEGORIES`, `ALWAYS_ON_TOOLS`, risk lists, `LOGICORE_BASH_*` env vars, and `ToolBudgetConfig` schema budgeting.
-- **[Individual Built-In Tool Specs (46 Tools)](./builtin/README.md)** — Dedicated per-tool specification sheets (`docs/tools/builtin/<tool_name>.md`) documenting exact Pydantic arguments, safety flags, internal behavior, examples, and tool-specific troubleshooting.
+- **[Built-In Tools & Presets](./builtin-tools-and-presets.md)** — Complete catalog of all 6 `TOOL_PRESETS`, 7 `TOOL_CATEGORIES`, `ALWAYS_ON_TOOLS`, risk lists, `LOGICORE_BASH_*` env vars, and `ToolBudgetConfig` schema budgeting.
+- **[Individual Built-In Tool Specs (18 Tools)](./builtin/README.md)** — Dedicated per-tool specification sheets (`docs/tools/builtin/<tool_name>.md`) documenting exact Pydantic arguments, safety flags, internal behavior, examples, and tool-specific troubleshooting.
 - **[Custom Tools](./custom-tools.md)** — Subclassing `BaseTool`, `ToolResult` sidecar metadata/images, `ToolContext` & `child_process_env()`, `@tool` decorator, `register_tool_from_function()`, `add_custom_tool()`, and `verify_prompt_tools()`.
 - **[Permissions & Parallelism](./permissions-and-parallelism.md)** — `PermissionSystem` (`DEFAULT`, `AUTO`, `PLAN`, `BYPASS`), `ToolExecutor` approval callbacks & `ApprovalDecision`, `classify_tool_risk()`, `ParallelBatcher` batching and character caps, and `ToolFailoverReason` / `RecoveryAction` auto-retry.
 

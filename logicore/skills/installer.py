@@ -25,7 +25,7 @@ from urllib.parse import unquote, urlparse
 
 import requests
 
-from logicore.runtime.context.experiment.utilities.files import atomic_write_bytes
+from logicore.utils.files import atomic_write_bytes
 
 SKILL_FILENAMES = ("SKILL.md", "skill.md", "Skill.md")
 MAX_FILES = 200
@@ -262,10 +262,15 @@ def _download(session: requests.Session, url: str, limit: int = MAX_FILE_BYTES) 
 
 
 def _fetch_generic_dir(session: requests.Session, base_url: str) -> List[FetchedFile]:
+    dir_url = base_url + "/"
     try:
-        resp = session.get(base_url + "/", timeout=TIMEOUT)
+        _assert_safe_install_url(dir_url)
+        resp = session.get(dir_url, timeout=TIMEOUT, allow_redirects=False)
+        if 300 <= resp.status_code < 400:
+            resp.close()
+            return []
         resp.raise_for_status()
-    except requests.RequestException:
+    except (requests.RequestException, SkillInstallError):
         return []
     if "html" not in (resp.headers.get("content-type") or "").lower():
         return []
